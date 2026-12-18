@@ -1,0 +1,44 @@
+{
+  "_catatan": "Invented test content only (obviously fake). db/contoh.sql is generated from this file: node tools/buat-seed.mjs tests/contoh-soal.json db/contoh.sql UJICOBA \"Uji coba (contoh)\"",
+  "numerik": [
+    { "id": "cn1", "teks": "CONTOH: 2 + 3 = ?", "opsi": ["4", "5", "6", "7"], "kunci": 1,
+      "pembahasan": "CONTOH-PEMBAHASAN-TIDAK-DISIMPAN" },
+    { "id": "cn2", "teks": "CONTOH: Berapa jumlah semua barang pada tabel?",
+      "tabel": { "kepala": ["Barang", "Jumlah"], "baris": [["Contoh A", "2"], ["Contoh B", "3"]] },
+      "opsi": ["4", "5", "6", "7"], "kunci": 1 }
+  ],
+  "penalaran": [
+    { "id": "cp1", "teks": "CONTOH: 2, 4, 6, ... Angka berikutnya?", "opsi": ["7", "8", "9", "10"], "kunci": 1 },
+    { "id": "cp2", "teks": "CONTOH: ● ○ ● ○ ... Bentuk berikutnya?", "opsi": ["●", "○", "■", "□"], "kunci": 0 }
+  ],
+  "teliti": [
+    { "id": "ct1", "kiri": "AB-1234-XY", "kanan": "AB-1234-XY", "sama": true },
+    { "id": "ct2", "kiri": "CONTOH/0001/A", "kanan": "CONTOH/0010/A", "sama": false }
+  ],
+  "arsip": [
+    { "id": "ca1", "teks": "CONTOH: Urutkan menurut abjad: Citra, Ani, Budi. Mana yang paling depan?",
+      "opsi": ["Citra", "Ani", "Budi", "Sama saja"], "kunci": 1 },
+    { "id": "ca2", "teks": "CONTOH: Ada dokumen bertanggal 3, 1 dan 2. Mana yang paling lama?",
+      "opsi": ["Tanggal 1", "Tanggal 2", "Tanggal 3", "Tidak tahu"], "kunci": 0 }
+  ],
+  "sikap": [
+    { "id": "cs1", "teks": "CONTOH: Anda menemukan salah ketik di catatan sendiri. Apa yang Anda lakukan?",
+      "opsi": ["Dibiarkan", "Menunggu ditegur", "Diperbaiki nanti", "Diperbaiki sekarang lalu memberi tahu"],
+      "skor": [0, 1, 2, 3] },
+    { "id": "cs2", "teks": "CONTOH: Pekerjaan menumpuk menjelang akhir hari. Apa yang Anda lakukan?",
+      "opsi": ["Membuat daftar dan mengerjakan yang penting dulu", "Bertanya ke atasan mana yang didahulukan",
+               "Mengerjakan yang paling mudah", "Pulang saja"],
+      "skor": [3, 2, 1, 0] }
+  ],
+  "tulis": [
+    { "id": "cw1", "teks": "CONTOH: Ceritakan singkat cara Anda menyimpan dokumen agar mudah dicari.",
+      "rubrik": ["CONTOH kriteria satu", "CONTOH kriteria dua"],
+      "contoh_baik": "CONTOH jawaban baik", "contoh_lemah": "CONTOH jawaban lemah" },
+    { "id": "cw2", "teks": "CONTOH: Apa yang Anda lakukan jika satu dokumen tidak ketemu?",
+      "rubrik": ["CONTOH kriteria tiga"],
+      "contoh_baik": "CONTOH jawaban baik dua", "contoh_lemah": "CONTOH jawaban lemah dua" }
+  ],
+  "cadangan": [
+    { "id": "cx1", "teks": "CONTOH-CADANGAN-TIDAK-DISIMPAN", "opsi": ["a", "b", "c", "d"], "kunci": 0 }
+  ]
+}

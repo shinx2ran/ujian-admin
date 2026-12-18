@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#1f5fa6">
+  <meta name="color-scheme" content="light">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex">
+  <title>Ujian Seleksi Admin</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="ikon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="ikon-192.png">
+  <link rel="stylesheet" href="gaya.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <a class="lompat sr-fokus" href="#utama">Langsung ke isi</a>
+  <header id="bilah" class="bilah" hidden>
+    <div class="bilah-dalam">
+      <div id="bilah-judul" class="bilah-judul"></div>
+      <div id="waktu" class="waktu" role="timer" aria-label="Sisa waktu">0:00</div>
+      <div id="bilah-posisi" class="bilah-posisi"></div>
+      <div class="kemajuan" aria-hidden="true"><span id="kemajuan-isi"></span></div>
+    </div>
+  </header>
+  <main id="utama" tabindex="-1">
+    <p class="memuat">Memuat…</p>
+    <noscript><p class="kotak-galat">Aplikasi ujian ini membutuhkan JavaScript. Aktifkan JavaScript di peramban Anda.</p></noscript>
+  </main>
+  <div id="sambung" class="sambung" role="status" hidden>Menyambung ulang…</div>
+  <div id="tirai" class="tirai" hidden><div class="tirai-isi" id="tirai-teks" role="status">Mengirim jawaban…</div></div>
+  <div id="umum" class="sr" aria-live="polite"></div>
+  <div id="waktu-umum" class="sr" aria-live="assertive"></div>
+</body>
+</html>

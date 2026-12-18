@@ -1,0 +1,607 @@
+// Web app tests (docs/KONTRAK.md, "Web app"): Playwright (Chromium, phone viewport 390x844) against
+// tools/server-lokal.mjs, which serves web/ and maps /rest/v1/rpc/<fn> to the local database as role anon.
+//
+//   node /home/user/POS-INDO-HPL/tools/pg-lokal.mjs pastikan   (local PostgreSQL 16 on 127.0.0.1:54329)
+//   npm run test:web
+//
+// The database in UJIAN_PG_URL (default ujian_uji) is rebuilt from db/skema.sql and db/contoh.sql (invented
+// content only). Never run this at the same time as test:db: both rebuild the same database.
+// UJIAN_LAYAR=1 also writes two screenshots into private/ (git-ignored) for a visual check.
+import assert from "node:assert/strict";
+import { execSync, spawn } from "node:child_process";
+import fs from "node:fs";
+import { createRequire } from "node:module";
+import net from "node:net";
+import path from "node:path";
+import { after, before, describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { muatPg, urlPg } from "../tools/lib/pg.mjs";
+
+const AKAR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const URL_DB = urlPg();
+const PESAN_SUDAH_TERDAFTAR = "Nomor ini sudah terdaftar untuk ujian ini. Hubungi panitia bila ini keliru.";
+const PONSEL = { width: 390, height: 844 };
+
+let pool;
+let browser;
+let server;
+let dasar;
+
+// ---------------------------------------------------------------------------------------------------------
+// Setup
+// ---------------------------------------------------------------------------------------------------------
+
+function muatPlaywright() {
+  const tempat = [import.meta.url, "/home/user/POS-INDO-HPL/package.json"];
+  try {
+    tempat.push(path.join(execSync("npm root -g", { encoding: "utf8" }).trim(), "_.js"));
+  } catch {
+    // no global npm
+  }
+  for (const t of tempat) {
+    try {
+      return createRequire(t)("playwright");
+    } catch {
+      // try the next one
+    }
+  }
+  throw new Error("Paket 'playwright' tidak ditemukan (lokal, di POS-INDO-HPL, atau global).");
+}
+
+async function siapkanDb() {
+  const pg = await muatPg();
+  const u = new URL(URL_DB);
+  const namaDb = decodeURIComponent(u.pathname.slice(1));
+  if (!/^ujian[a-z0-9_]*$/.test(namaDb)) throw new Error(`refusing to use database "${namaDb}": its name must start with "ujian"`);
+  u.pathname = "/postgres";
+  const admin = new pg.Client({ connectionString: u.toString() });
+  await admin.connect();
+  try {
+    const ada = await admin.query("select 1 from pg_database where datname = $1", [namaDb]);
+    if (!ada.rowCount) await admin.query(`create database "${namaDb}"`);
+    await admin.query(`do $$ begin
+      if not exists (select 1 from pg_roles where rolname = 'anon') then create role anon nologin; end if;
+      if not exists (select 1 from pg_roles where rolname = 'authenticated') then create role authenticated nologin; end if;
+      if not exists (select 1 from pg_roles where rolname = 'service_role') then create role service_role nologin bypassrls; end if;
+    exception when duplicate_object or unique_violation then null; end $$`);
+  } finally {
+    await admin.end();
+  }
+  pool = new pg.Pool({ connectionString: URL_DB, max: 4 });
+  await pool.query("drop schema if exists ujian cascade");
+  await pool.query(`do $$ declare f regprocedure; begin
+    for f in select p.oid::regprocedure from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+              where n.nspname = 'public' and p.proname like 'ujian\\_%' loop
+      execute 'drop function ' || f::text;
+    end loop; end $$`);
+  await pool.query(fs.readFileSync(path.join(AKAR, "db/skema.sql"), "utf8"));
+  await pool.query(fs.readFileSync(path.join(AKAR, "db/contoh.sql"), "utf8"));
+}
+
+function portBebas() {
+  return new Promise((resolve, reject) => {
+    const s = net.createServer();
+    s.unref();
+    s.on("error", reject);
+    s.listen(0, "127.0.0.1", () => {
+      const { port } = s.address();
+      s.close(() => resolve(port));
+    });
+  });
+}
+
+async function mulaiServer() {
+  const port = await portBebas();
+  server = spawn(process.execPath, [path.join(AKAR, "tools/server-lokal.mjs")], {
+    env: { ...process.env, PORT: String(port), HOST: "127.0.0.1", UJIAN_UJI: "1", UJIAN_PG_URL: URL_DB },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let log = "";
+  await new Promise((resolve, reject) => {
+    const batas = setTimeout(() => reject(new Error(`server-lokal did not start: ${log}`)), 15000);
+    server.stdout.on("data", (c) => {
+      log += c;
+      if (log.includes("server-lokal:")) {
+        clearTimeout(batas);
+        resolve();
+      }
+    });
+    server.stderr.on("data", (c) => {
+      log += c;
+    });
+    server.on("exit", (code) => {
+      clearTimeout(batas);
+      reject(new Error(`server-lokal exited (${code}): ${log}`));
+    });
+  });
+  dasar = `http://127.0.0.1:${port}`;
+}
+
+before(async () => {
+  await siapkanDb();
+  await mulaiServer();
+  browser = await muatPlaywright().chromium.launch();
+});
+
+after(async () => {
+  await browser?.close();
+  if (server && server.exitCode === null) {
+    server.kill();
+    await new Promise((r) => server.once("exit", r));
+  }
+  await pool?.end();
+});
+
+// ---------------------------------------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------------------------------------
+
+/** A fresh phone-sized browser context. Service workers are blocked except where a test needs one. */
+async function halamanBaru({ sw = false, init } = {}) {
+  const ctx = await browser.newContext({ viewport: PONSEL, serviceWorkers: sw ? "allow" : "block" });
+  if (init) await ctx.addInitScript(init);
+  const page = await ctx.newPage();
+  const galat = [];
+  const dialog = [];
+  page.on("pageerror", (e) => galat.push(String(e)));
+  page.on("dialog", (d) => {
+    dialog.push(d.type());
+    d.accept().catch(() => {});
+  });
+  return { ctx, page, galat, dialog };
+}
+
+async function tungguSampai(fn, pesan, ms = 10000) {
+  const batas = Date.now() + ms;
+  for (;;) {
+    const v = await fn();
+    if (v) return v;
+    if (Date.now() > batas) throw new Error(`timeout: ${pesan}`);
+    await new Promise((r) => setTimeout(r, 100));
+  }
+}
+
+async function hook(jalur, body) {
+  const r = await fetch(`${dasar}/__uji/${jalur}`, { method: "POST", body: JSON.stringify(body) });
+  assert.equal(r.status, 200);
+  return r.json();
+}
+
+let nomor = 0;
+function hpBaru() {
+  nomor += 1;
+  return `0857${String(nomor).padStart(7, "0")}`;
+}
+
+const judul = (page, teks) => page.getByRole("heading", { level: 1, name: teks, exact: true });
+const tekan = (page, teks) => page.getByRole("button", { name: teks, exact: true }).click();
+
+async function isiData(page, { nama = "Peserta Uji Web", hp = hpBaru(), tahun = "2025", setuju = true } = {}) {
+  await page.getByLabel("Nama lengkap").fill(nama);
+  await page.getByLabel("Nomor HP (WhatsApp)").fill(hp);
+  await page.getByLabel("Asal sekolah").fill("SMK Contoh Web");
+  await page.getByLabel("Jurusan").fill("Contoh Jurusan");
+  await page.getByLabel("Tahun lulus").fill(tahun);
+  await page.getByLabel("Kota tempat tinggal").fill("Kota Contoh");
+  if (setuju) await page.getByLabel("Data saya dipakai hanya untuk seleksi ini").check();
+  return hp;
+}
+
+/** Opens the link with the code, registers, and stops on the rules screen. */
+async function daftar(page, data = {}) {
+  await page.goto(`${dasar}/?k=UJICOBA`);
+  await judul(page, "Data diri").waitFor();
+  const hp = await isiData(page, data);
+  await tekan(page, "Daftar");
+  await judul(page, "Sebelum mulai").waitFor();
+  return hp;
+}
+
+async function mulaiBagian(page, judulBagian) {
+  await judul(page, judulBagian).waitFor();
+  await tekan(page, "Mulai bagian ini");
+  await page.locator(".soal-area").waitFor();
+}
+
+/** Taps the option whose text is exactly `teks` (the label reads letter + text, e.g. "B5"). */
+async function pilih(page, teks) {
+  const esc = teks.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  await page.locator("label.opsi").filter({ hasText: new RegExp(`^[A-D]${esc}$`) }).click();
+}
+
+async function kirim(page) {
+  await tekan(page, "Kirim bagian ini");
+  await tekan(page, "Ya, kirim");
+}
+
+async function tokenDari(page) {
+  return page.evaluate(() => JSON.parse(localStorage.getItem("ujian.token")));
+}
+
+/** No horizontal scroll at 320 px wide; then back to the phone viewport. */
+async function cekLebar(page, layar) {
+  await page.setViewportSize({ width: 320, height: 700 });
+  const ukuran = await page.evaluate(
+    () => new Promise((r) => requestAnimationFrame(() => r([document.documentElement.scrollWidth, window.innerWidth]))),
+  );
+  await page.setViewportSize(PONSEL);
+  assert.ok(ukuran[0] <= ukuran[1], `${layar}: horizontal scroll at 320 px (${ukuran[0]} > ${ukuran[1]})`);
+}
+
+async function detikTampil(page) {
+  const t = await page.locator("#waktu").textContent();
+  const m = /^(\d+):(\d\d)$/.exec(t.trim());
+  assert.ok(m, `countdown text "${t}"`);
+  return Number(m[1]) * 60 + Number(m[2]);
+}
+
+async function sembunyikanTab(page) {
+  await page.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+    document.dispatchEvent(new Event("visibilitychange"));
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+}
+
+async function jawabanDb(token) {
+  const r = await pool.query(
+    `select j.soal_id, j.jawaban, j.poin from ujian.jawaban j join ujian.peserta p on p.id = j.peserta_id
+      where p.token = $1 order by j.soal_id`,
+    [token],
+  );
+  return Object.fromEntries(r.rows.map((x) => [x.soal_id, x]));
+}
+
+async function sesiDb(token, bagian) {
+  const r = await pool.query(
+    `select sb.* from ujian.sesi_bagian sb join ujian.peserta p on p.id = sb.peserta_id
+      where p.token = $1 and sb.bagian = $2`,
+    [token, bagian],
+  );
+  return r.rows[0];
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------------------
+
+describe("aplikasi peserta", () => {
+  test("a full run on a phone: every screen, no horizontal scroll at 320 px, no score at the end", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    const layar = process.env.UJIAN_LAYAR === "1";
+    if (layar) fs.mkdirSync(path.join(AKAR, "private"), { recursive: true });
+
+    await page.goto(`${dasar}/?k=UJICOBA`);
+    const panjangRiwayat = await page.evaluate(() => history.length);
+    await judul(page, "Data diri").waitFor();
+    assert.match(await page.locator("main").textContent(), /Uji coba \(contoh\)/);
+    await cekLebar(page, "data diri");
+    await isiData(page);
+    await tekan(page, "Daftar");
+
+    await judul(page, "Sebelum mulai").waitFor();
+    const aturan = await page.locator("main").textContent();
+    assert.match(aturan, /6 bagian/);
+    assert.match(aturan, /Waktu seluruhnya: 20 menit/);
+    assert.match(aturan, /tidak bisa kembali ke bagian sebelumnya/);
+    assert.ok(!(await page.url()).includes("k=UJICOBA"), "the code is removed from the address once registered");
+    await cekLebar(page, "aturan");
+    await tekan(page, "Mulai ujian");
+
+    // numerik (pg, with a table in question 2)
+    await judul(page, "Logika berhitung").waitFor();
+    assert.match(await page.locator("main").textContent(), /Bagian 1 dari 6/);
+    await cekLebar(page, "pengantar");
+    await mulaiBagian(page, "Logika berhitung");
+    assert.equal(await page.locator("#bilah").isVisible(), true);
+    assert.equal(await page.locator("#bilah-posisi").textContent(), "Soal 1 dari 2");
+    assert.ok((await detikTampil(page)) > 350);
+    assert.equal(await page.getByRole("button", { name: "Kembali" }).isDisabled(), true);
+    await pilih(page, "5");
+    assert.equal(await page.locator("label.opsi.dipilih").count(), 1);
+    await tekan(page, "Lanjut");
+    assert.equal(await page.locator("#bilah-posisi").textContent(), "Soal 2 dari 2");
+    assert.equal(await page.locator(".tabel-wadah table th").count(), 2);
+    await pilih(page, "5");
+    assert.match(await page.locator(".sisa-jawab").textContent(), /Semua soal sudah dijawab/);
+    await cekLebar(page, "soal pg dengan tabel");
+    if (layar) await page.screenshot({ path: path.join(AKAR, "private/layar-pg.png") });
+    await kirim(page);
+
+    // penalaran (pg, symbol-only options)
+    await mulaiBagian(page, "Penalaran");
+    await pilih(page, "8");
+    await tekan(page, "Lanjut");
+    assert.equal(await page.locator(".soal-teks .simbol").count(), 1, "symbol run is wrapped for large display");
+    assert.equal(await page.locator(".opsi .teks.simbol-saja").count(), 4);
+    await pilih(page, "●");
+    await cekLebar(page, "soal simbol");
+    await kirim(page);
+
+    // teliti (pasangan)
+    await mulaiBagian(page, "Ketelitian");
+    assert.equal(await page.locator(".pasangan").count(), 2);
+    assert.equal(await page.locator("#bilah-posisi").textContent(), "Terjawab 0 dari 2");
+    const baris = page.locator(".pasangan");
+    await baris.nth(0).getByRole("button", { name: "Sama" }).click();
+    await baris.nth(1).getByRole("button", { name: "Sama" }).click();
+    await baris.nth(1).getByRole("button", { name: "Beda" }).click(); // change of mind
+    assert.equal(await baris.nth(1).getByRole("button", { name: "Beda" }).getAttribute("aria-pressed"), "true");
+    assert.equal(await baris.nth(1).getByRole("button", { name: "Sama" }).getAttribute("aria-pressed"), "false");
+    assert.equal(await page.locator("#bilah-posisi").textContent(), "Terjawab 2 dari 2");
+    const fontMono = await page.locator(".pasangan .mono").first().evaluate((e) => getComputedStyle(e).fontFamily);
+    assert.match(fontMono, /monospace/);
+    await cekLebar(page, "pasangan");
+    if (layar) await page.screenshot({ path: path.join(AKAR, "private/layar-pasangan.png") });
+    await kirim(page);
+
+    // arsip (pg), one left blank
+    await mulaiBagian(page, "Rekap dan pengarsipan");
+    await pilih(page, "Ani");
+    await tekan(page, "Lanjut");
+    assert.match(await page.locator(".sisa-jawab").textContent(), /1 soal belum dijawab/);
+    await tekan(page, "Kirim bagian ini");
+    assert.match(await page.locator(".konfirmasi").textContent(), /1 soal belum dijawab/);
+    await tekan(page, "Batal");
+    await tekan(page, "Kirim bagian ini");
+    await tekan(page, "Ya, kirim");
+
+    // sikap
+    await mulaiBagian(page, "Sikap kerja");
+    await pilih(page, "Diperbaiki sekarang lalu memberi tahu");
+    await tekan(page, "Lanjut");
+    await pilih(page, "Membuat daftar dan mengerjakan yang penting dulu");
+    await cekLebar(page, "sikap");
+    await kirim(page);
+
+    // tulis
+    await mulaiBagian(page, "Jawaban tertulis");
+    await page.getByLabel("Jawaban Anda").fill("Jawaban contoh pertama.\nBaris kedua.");
+    assert.match(await page.locator(".hitung").textContent(), /^36 \/ 2000 karakter$/);
+    await tekan(page, "Lanjut");
+    await page.getByLabel("Jawaban Anda").fill("<i>teks</i> contoh kedua");
+    await cekLebar(page, "tulis");
+    const token = await tokenDari(page);
+    await kirim(page);
+
+    // finished
+    await judul(page, "Terima kasih").waitFor();
+    const akhir = await page.locator("main").textContent();
+    assert.match(akhir, /Hasil seleksi akan dihubungi melalui WhatsApp/);
+    assert.doesNotMatch(akhir, /skor|nilai|poin|benar|salah|\d/i, "the finished screen shows no score");
+    assert.equal(await page.locator("#bilah").isVisible(), false);
+    await cekLebar(page, "selesai");
+    assert.equal(await page.evaluate(() => history.length), panjangRiwayat, "screens replace the history entry");
+
+    // what the database stored
+    const j = await jawabanDb(token);
+    assert.equal(Object.keys(j).length, 12);
+    const poin = (ids) => ids.reduce((a, id) => a + Number(j[id].poin), 0);
+    assert.equal(poin(["cn1", "cn2"]), 2);
+    assert.equal(poin(["cp1", "cp2"]), 2);
+    assert.equal(poin(["ct1", "ct2"]), 2);
+    assert.deepEqual(j.ca2.jawaban, { pilih: null });
+    assert.equal(poin(["ca1", "ca2"]), 1);
+    assert.equal(poin(["cs1", "cs2"]), 6);
+    assert.equal(j.cw1.jawaban.teks, "Jawaban contoh pertama.\nBaris kedua.");
+    assert.equal(j.cw2.jawaban.teks, "<i>teks</i> contoh kedua");
+    const p = await pool.query("select selesai_at, nama, jurusan, kota, tahun_lulus from ujian.peserta where token = $1", [token]);
+    assert.ok(p.rows[0].selesai_at);
+    assert.equal(p.rows[0].tahun_lulus, 2025);
+    assert.deepEqual(await page.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith("ujian.draf."))), []);
+
+    // reopening the link after finishing shows the finished screen
+    await page.goto(`${dasar}/?k=UJICOBA`);
+    await judul(page, "Terima kasih").waitFor();
+
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("a refresh in the middle of a section keeps the answers, the position and the clock", async () => {
+    const { ctx, page, galat, dialog } = await halamanBaru();
+    await daftar(page);
+    await tekan(page, "Mulai ujian");
+    await mulaiBagian(page, "Logika berhitung");
+    await pilih(page, "6");
+    await tekan(page, "Lanjut");
+    await sembunyikanTab(page);
+    const token = await tokenDari(page);
+    await hook("geser-waktu", { token, bagian: "numerik", detik: 100 });
+
+    await page.reload();
+    await page.locator(".soal-area").waitFor();
+    assert.ok(dialog.includes("beforeunload"), `a running section warns before leaving (${dialog})`);
+    assert.equal(await page.locator("#bilah-posisi").textContent(), "Soal 2 dari 2");
+    const sisa = await detikTampil(page);
+    assert.ok(sisa <= 260 && sisa >= 240, `clock kept: ${sisa}`);
+    await tekan(page, "Kembali");
+    assert.match(await page.locator("label.opsi.dipilih").textContent(), /^[A-D]6$/);
+    assert.equal(await page.locator("label.opsi.dipilih input").isChecked(), true);
+    await sembunyikanTab(page);
+
+    await tekan(page, "Lanjut");
+    await kirim(page);
+    await judul(page, "Penalaran").waitFor();
+    const j = await jawabanDb(token);
+    assert.deepEqual(j.cn1.jawaban, { pilih: 2 });
+    assert.deepEqual(j.cn2.jawaban, { pilih: null });
+    assert.equal((await sesiDb(token, "numerik")).pindah_tab, 2, "two tab switches; the reload is not one");
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("at 0 the section is sent automatically, with the answers given", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await daftar(page);
+    await tekan(page, "Mulai ujian");
+    await mulaiBagian(page, "Logika berhitung");
+    await pilih(page, "5");
+    const token = await tokenDari(page);
+    await hook("geser-waktu", { token, bagian: "numerik", detik: 352 });
+    await page.reload();
+    await page.locator(".soal-area").waitFor();
+    assert.ok((await detikTampil(page)) <= 8);
+    assert.equal(await page.locator("#bilah.hampir").count(), 1, "the countdown is red near the end");
+    await judul(page, "Penalaran").waitFor({ timeout: 15000 });
+    assert.match(await page.locator("#waktu-umum").textContent(), /Waktu habis/);
+    const sb = await sesiDb(token, "numerik");
+    assert.ok(sb.kirim_at);
+    const j = await jawabanDb(token);
+    assert.deepEqual(j.cn1.jawaban, { pilih: 1 });
+    assert.equal(Number(j.cn1.poin), 1);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("the countdown turns red and is announced at 60 s", async () => {
+    const { ctx, page } = await halamanBaru();
+    await daftar(page);
+    await tekan(page, "Mulai ujian");
+    await mulaiBagian(page, "Logika berhitung");
+    assert.equal(await page.locator("#bilah.hampir").count(), 0);
+    const token = await tokenDari(page);
+    await hook("geser-waktu", { token, bagian: "numerik", detik: 299 });
+    await page.reload();
+    await page.locator(".soal-area").waitFor();
+    await tungguSampai(async () => (await page.locator("#bilah.hampir").count()) === 1, "red countdown");
+    await tungguSampai(async () => /Sisa waktu/.test(await page.locator("#waktu-umum").textContent()), "announcement");
+    await ctx.close();
+  });
+
+  test("a duplicate registration is refused with the agreed message", async () => {
+    const satu = await halamanBaru();
+    const hp = await daftar(satu.page);
+    await satu.ctx.close();
+
+    const dua = await halamanBaru();
+    await dua.page.goto(`${dasar}/?k=UJICOBA`);
+    await judul(dua.page, "Data diri").waitFor();
+    await isiData(dua.page, { nama: "Peserta Lain", hp: `+62 ${hp.slice(1, 4)}-${hp.slice(4)}` });
+    await tekan(dua.page, "Daftar");
+    await dua.page.locator(".kotak-galat").filter({ hasText: PESAN_SUDAH_TERDAFTAR }).waitFor();
+    assert.equal(await judul(dua.page, "Data diri").isVisible(), true);
+    assert.equal(await tokenDari(dua.page), null);
+    await dua.ctx.close();
+  });
+
+  test("a wrong code is refused; a correct code in lower case is accepted", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await page.goto(`${dasar}/?k=SALAH123`);
+    await judul(page, "Ujian Seleksi Admin").waitFor();
+    await page.locator("#kode-galat").filter({ hasText: "Kode ujian tidak dikenal" }).waitFor();
+    assert.equal(await page.getByLabel("Kode ujian").inputValue(), "SALAH123");
+    await cekLebar(page, "kode");
+    await page.getByLabel("Kode ujian").fill("ab");
+    await tekan(page, "Lanjut");
+    assert.match(await page.locator("#kode-galat").textContent(), /6 sampai 12 huruf/);
+    await page.getByLabel("Kode ujian").fill("  ujicoba ");
+    await tekan(page, "Lanjut");
+    await judul(page, "Data diri").waitFor();
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("invalid personal data is marked per field", async () => {
+    const { ctx, page } = await halamanBaru();
+    await page.goto(`${dasar}/?k=UJICOBA`);
+    await judul(page, "Data diri").waitFor();
+    await isiData(page, { nama: "AB", hp: "12345", tahun: "2010", setuju: false });
+    await tekan(page, "Daftar");
+    for (const k of ["nama", "hp", "tahun_lulus", "setuju"]) {
+      assert.notEqual((await page.locator(`#${k}-galat`).textContent()).trim(), "", k);
+      assert.equal(await page.locator(`#${k}`).getAttribute("aria-invalid"), "true", k);
+    }
+    assert.equal((await page.locator("#sekolah-galat").textContent()).trim(), "");
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "nama");
+    const n = await pool.query("select count(*)::int as n from ujian.peserta where nama = 'AB'");
+    assert.equal(n.rows[0].n, 0);
+    await ctx.close();
+  });
+
+  test("a dropped connection while sending is retried until it succeeds (idempotent)", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await daftar(page);
+    await tekan(page, "Mulai ujian");
+    await mulaiBagian(page, "Logika berhitung");
+    await pilih(page, "5");
+    await tekan(page, "Lanjut");
+    const token = await tokenDari(page);
+
+    // The server runs the send but the answer is lost, twice; the third try gets the answer.
+    await hook("putus", { kali: 2, setelah: true });
+    await kirim(page);
+    await page.locator("#sambung").filter({ hasText: "Menyambung ulang…" }).waitFor();
+    await judul(page, "Penalaran").waitFor({ timeout: 15000 });
+    assert.equal(await page.locator("#sambung").isVisible(), false);
+    assert.deepEqual((await jawabanDb(token)).cn1.jawaban, { pilih: 1 });
+
+    // The connection drops before the server sees the call.
+    await mulaiBagian(page, "Penalaran");
+    await pilih(page, "8");
+    await tekan(page, "Lanjut");
+    await hook("putus", { kali: 1 });
+    await kirim(page);
+    await judul(page, "Ketelitian").waitFor({ timeout: 15000 });
+    assert.deepEqual((await jawabanDb(token)).cp1.jawaban, { pilih: 1 });
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("a name with markup is shown as text", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await daftar(page, { nama: "Uji <b>x</b> Nama" });
+    await tekan(page, "Mulai ujian");
+    await judul(page, "Logika berhitung").waitFor();
+    const nama = page.locator(".nama-peserta");
+    assert.equal(await nama.textContent(), "Uji <b>x</b> Nama");
+    assert.equal(await page.locator(".nama-peserta b, main b").count(), 0);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("without localStorage the test can still be taken", async () => {
+    const { ctx, page, galat } = await halamanBaru({
+      init: () => {
+        Object.defineProperty(window, "localStorage", {
+          configurable: true,
+          get() {
+            throw new DOMException("blocked", "SecurityError");
+          },
+        });
+      },
+    });
+    await daftar(page);
+    await tekan(page, "Mulai ujian");
+    await mulaiBagian(page, "Logika berhitung");
+    await pilih(page, "5");
+    await tekan(page, "Lanjut");
+    await kirim(page);
+    await judul(page, "Penalaran").waitFor();
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("the service worker serves the shell offline and never caches API calls", async () => {
+    const { ctx, page, galat } = await halamanBaru({ sw: true });
+    await page.goto(`${dasar}/?k=UJICOBA`);
+    await judul(page, "Data diri").waitFor();
+    await page.evaluate(() => navigator.serviceWorker.ready);
+    await tungguSampai(() => page.evaluate(() => !!navigator.serviceWorker.controller), "page controlled by the worker");
+    const disimpan = await page.evaluate(async () => {
+      const hasil = [];
+      for (const n of await caches.keys()) for (const r of await (await caches.open(n)).keys()) hasil.push(r.url);
+      return hasil;
+    });
+    assert.ok(disimpan.some((u) => u.endsWith("/app.js")), JSON.stringify(disimpan));
+    assert.ok(!disimpan.some((u) => u.includes("/rest/")), JSON.stringify(disimpan));
+
+    await ctx.setOffline(true);
+    await page.goto(`${dasar}/`);
+    await judul(page, "Ujian Seleksi Admin").waitFor();
+    await ctx.setOffline(false);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+});

@@ -1,0 +1,12 @@
+{
+  "name": "ujian-admin",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Selection test for back-office admin candidates (PWA + Supabase)",
+  "type": "module",
+  "scripts": {
+    "test:db": "node --test tests/db.test.mjs",
+    "test:web": "node --test tests/web.test.mjs",
+    "serve": "node tools/server-lokal.mjs"
+  }
+}

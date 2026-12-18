@@ -1,0 +1,84 @@
+// Talks to Supabase's REST interface (PostgREST) directly: POST {url}/rest/v1/rpc/<fn> with the named
+// arguments as the JSON body. No supabase-js and no third-party script, so the app runs from any static host.
+import config from "./config.js";
+
+/** No answer, or a temporary server error: the call may be repeated (all calls but ujian_daftar are idempotent). */
+export class GalatJaringan extends Error {}
+
+/** A definite error answer from the API layer (HTTP 4xx): repeating it will not help. */
+export class GalatApi extends Error {
+  constructor(status, body) {
+    super(`HTTP ${status}`);
+    this.status = status;
+    this.body = body;
+  }
+}
+
+const BATAS_MS = 15000;
+const JEDA_AWAL_MS = 1000;
+const JEDA_MAKS_MS = 10000;
+
+export function sudahDiatur() {
+  return (
+    !!config &&
+    typeof config.url === "string" &&
+    typeof config.kunci === "string" &&
+    /^https?:\/\//.test(config.url) &&
+    !/GANTI/.test(config.url + config.kunci)
+  );
+}
+
+/** One call. Returns the function's jsonb answer ({ok, ...}); throws GalatJaringan or GalatApi. */
+export async function panggil(fn, args) {
+  const ctl = new AbortController();
+  const waktuHabis = setTimeout(() => ctl.abort(), BATAS_MS);
+  try {
+    let res;
+    try {
+      res = await fetch(`${config.url.replace(/\/+$/, "")}/rest/v1/rpc/${fn}`, {
+        method: "POST",
+        headers: {
+          apikey: config.kunci,
+          Authorization: `Bearer ${config.kunci}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(args),
+        cache: "no-store",
+        signal: ctl.signal,
+      });
+    } catch (e) {
+      throw new GalatJaringan(String(e?.message || e));
+    }
+    if (res.status >= 500 || res.status === 408 || res.status === 429) throw new GalatJaringan(`HTTP ${res.status}`);
+    let body;
+    try {
+      body = await res.json();
+    } catch {
+      throw new GalatJaringan("jawaban tidak terbaca");
+    }
+    if (!res.ok || !body || typeof body !== "object") throw new GalatApi(res.status, body);
+    return body;
+  } finally {
+    clearTimeout(waktuHabis);
+  }
+}
+
+const tidur = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Repeats an idempotent call on network errors with a growing pause (1 s, 2 s, 4 s, ... up to 10 s), without
+ * a limit: the server decides when it is too late. saatMenunggu() runs before each pause.
+ */
+export async function panggilUlang(fn, args, { saatMenunggu } = {}) {
+  let jeda = JEDA_AWAL_MS;
+  for (;;) {
+    try {
+      return await panggil(fn, args);
+    } catch (e) {
+      if (!(e instanceof GalatJaringan)) throw e;
+      saatMenunggu?.();
+      await tidur(jeda);
+      jeda = Math.min(jeda * 2, JEDA_MAKS_MS);
+    }
+  }
+}
