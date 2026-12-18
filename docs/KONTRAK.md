@@ -1,0 +1,141 @@
+# Ujian seleksi admin: design contract
+
+A small, separate app (not part of the POS). Candidates (fresh SMK graduates) take a 20-minute selection test on
+their own phone. Answers are stored in Supabase (PostgreSQL). Objective parts are scored by the database; the
+written answer is graded later by Claude, which also writes a summary for the owner.
+
+UI text: Bahasa Indonesia. Code, comments, docs: English. No build step for the web app.
+
+## Security rules (the reason for this shape)
+
+- This repository is PUBLIC. It never contains a question, an answer key, a rubric or any candidate data.
+  Questions and keys live only in the database. `private/` is git-ignored.
+- The browser uses the public (publishable) Supabase key, so every candidate can call the API freely.
+  Therefore: all tables are in schema `ujian`, which PostgREST does not expose; RLS is enabled on every table
+  with NO policy; `anon` and `authenticated` get no table privilege. The only door is a handful of
+  `security definer` functions in `public`, each with `set search_path = ''`, execute revoked from `public`
+  and granted to `anon, authenticated`.
+- No function ever returns a key, a score, a rubric, another candidate's data, or whether a given answer was
+  right. A candidate never sees their result.
+- Every candidate action is authorised by the secret `token` (uuid) given at registration. Unknown token:
+  the same refusal as any other (no detail).
+- Text from candidates is data: the web app sets it with textContent only.
+
+## Tables (schema `ujian`)
+
+- `gelombang` (kode text pk, nama text, aktif boolean, dibuat_at). A batch; `kode` is the access code the owner
+  hands out (6-12 chars, upper case letters and digits; compared case-insensitively, trimmed).
+- `bagian` (kode text pk, urut int unique, judul text, petunjuk text, jenis text check in
+  ('pg','pasangan','sikap','tulis'), detik int > 0, bobot int >= 0).
+- `soal` (id text pk, bagian text references bagian, urut int, isi jsonb, kunci jsonb, aktif boolean default true,
+  unique (bagian, urut)).
+  - pg: isi {teks, tabel?: {kepala: [..], baris: [[..]]}, opsi: [4 strings]}, kunci {kunci: 0..3}
+  - pasangan: isi {kiri, kanan}, kunci {sama: bool}
+  - sikap: isi {teks, opsi: [4 strings]}, kunci {skor: [4 ints 0..3]}
+  - tulis: isi {teks}, kunci {rubrik: [..], contoh_baik, contoh_lemah}
+- `peserta` (id uuid pk, token uuid unique not null, gelombang text references gelombang, nama text, hp text,
+  hp_norm text, sekolah text, jurusan text, tahun_lulus int, kota text, setuju boolean, user_agent text,
+  daftar_at timestamptz, selesai_at timestamptz null, unique (gelombang, hp_norm)).
+  `hp_norm` = digits only, a leading 62 or 0 removed.
+- `sesi_bagian` (peserta_id, bagian, mulai_at, kirim_at null, telat_detik int null, pindah_tab int default 0,
+  primary key (peserta_id, bagian)).
+- `jawaban` (peserta_id, soal_id, jawaban jsonb, poin numeric null, maks numeric, primary key (peserta_id, soal_id)).
+  jawaban: pg/sikap {pilih: 0..3 | null}, pasangan {sama: bool | null}, tulis {teks}.
+  poin: pg 1/0; pasangan +1 right, -1 wrong, 0 blank; sikap = skor of the chosen option (0 when blank); tulis null
+  until graded. maks: pg 1, pasangan 1, sikap 3, tulis 4.
+- `penilaian` (peserta_id pk, skor_tulis numeric null check 0..4, alasan_tulis text, ringkasan text,
+  kekuatan text, perhatian text, rekomendasi text check in ('lanjut','pertimbangkan','tidak'), dinilai_at,
+  dinilai_oleh text). Written only by the grader (service role / SQL editor), never through the API.
+- View `ujian.v_hasil`: one row per peserta with, per bagian, raw points, max, the weighted score
+  (pasangan: greatest(sum,0)/count*bobot; others sum(poin)/sum(maks)*bobot; tulis uses penilaian.skor_tulis/4*bobot,
+  null until graded), total (null-safe: tulis counts 0 until graded, plus a flag `tulis_dinilai`), the signals
+  (total telat_detik, total pindah_tab, minutes used), and the penilaian columns. `ujian.v_belum_dinilai`:
+  finished candidates without a penilaian row, with the written question, rubric and their text.
+
+## API (functions in `public`; all return jsonb; refusals are {ok:false, kode:'...'} with HTTP 200)
+
+1. `ujian_info(p_kode text)` -> {ok, gelombang: nama, bagian: [{kode, urut, judul, jenis, jumlah, detik}], total_detik}.
+   Refusal: KODE_SALAH (unknown or inactive; same answer for both).
+2. `ujian_daftar(p_kode text, p_data jsonb)` p_data {nama, hp, sekolah, jurusan, tahun_lulus, kota, setuju:true, user_agent}
+   -> {ok, token}. Validation: nama 3-80 chars, hp_norm 9-13 digits, sekolah 3-100, jurusan <= 60, tahun_lulus
+   2015..current year+1, kota <= 60, setuju must be true. Refusals: KODE_SALAH, DATA_TIDAK_VALID {kolom},
+   SUDAH_TERDAFTAR (same gelombang + hp_norm; never returns the old token).
+3. `ujian_status(p_token uuid)` -> {ok, nama, selesai: bool, bagian: [{kode, urut, judul, jenis, jumlah, detik,
+   status: 'belum'|'berjalan'|'selesai', sisa_detik}]}. A section is 'selesai' when sent OR when its time plus
+   the grace has passed (then it can no longer be opened or sent). Refusal: TOKEN_SALAH.
+4. `ujian_mulai_bagian(p_token uuid, p_bagian text)` -> {ok, bagian: {kode, judul, petunjuk, jenis, detik},
+   sisa_detik, soal: [{id, isi}]}. Sections go strictly in `urut` order: every earlier section must be 'selesai'.
+   The first call stamps mulai_at; later calls (refresh, reconnect) return the same questions and the remaining
+   time, never a fresh clock. `isi` is returned WITHOUT kunci. For pg and sikap the options are returned as
+   opsi: [{k: original index, t: text}] in an order shuffled per candidate and question (stable across calls:
+   derive it from md5(peserta_id || soal_id)); pasangan and tulis as stored. Refusals: TOKEN_SALAH, SUDAH_SELESAI
+   (whole test finished), BAGIAN_SALAH (unknown, not next in order, or already selesai).
+5. `ujian_kirim_bagian(p_token uuid, p_bagian text, p_jawaban jsonb, p_pindah_tab int)` p_jawaban
+   {"<soal_id>": {pilih|sama|teks}, ...} -> {ok, berikut: kode of the next section or null}. Stores one jawaban
+   row per active question of the section (missing or malformed entries are stored as blank; unknown ids are
+   ignored; teks is trimmed and cut to 2000 chars), scores pg/pasangan/sikap, stamps kirim_at and
+   telat_detik = greatest(0, seconds after mulai_at + detik). Late answers are STILL stored and scored
+   (the owner sees the lateness), except that more than 120 s late is refused (BAGIAN_SALAH) and the section
+   counts as blank. Idempotent: a second send of a section already sent returns {ok:true, berikut} and changes
+   nothing. Refusals: TOKEN_SALAH, SUDAH_SELESAI, BAGIAN_SALAH (not started, or not the running one).
+6. `ujian_selesai(p_token uuid)` -> {ok}. Stamps selesai_at once (idempotent). Allowed when every section is
+   'selesai'; otherwise BAGIAN_SALAH.
+
+All time comes from the database clock (`clock_timestamp()` / `now()`); the client clock is display only.
+Two concurrent calls for one candidate must not double-write: lock the peserta row (`for update`).
+
+## Web app (`web/`, static, vanilla JS, no framework, no build)
+
+Files: index.html, app.js, api.js, gaya.css, config.js ({url, kunci} of the Supabase project; the publishable
+key is public by design), manifest.webmanifest, sw.js (caches the shell only, never API calls), ikon (SVG + PNG).
+Screens, one at a time, phone portrait first (works at 320 px), large tap targets, no horizontal scroll:
+
+1. Kode ujian (also read from ?k=KODE in the link). 2. Data diri + consent checkbox ("Data saya dipakai hanya
+untuk seleksi ini"). 3. Aturan: sections and minutes from ujian_info, the rules (waktu berjalan terus, tidak
+bisa kembali ke bagian sebelumnya, jangan menutup halaman, kerjakan sendiri), button "Mulai ujian".
+4. Per section: an intro card (judul, petunjuk, jumlah soal, waktu) with "Mulai bagian ini" (the clock starts
+only then, on the server), then the questions with a sticky countdown bar. pg/sikap: one question per screen,
+tap an option, "Lanjut"/"Kembali" inside the section, a progress indicator; the last screen has "Kirim bagian
+ini" with the count of unanswered questions. pasangan: a scrolling list, each row shows kiri and kanan in a
+large monospace face stacked vertically with two buttons "Sama" / "Beda". tulis: the question, a textarea with a
+character count. When the countdown reaches 0 the section is sent automatically.
+5. Selesai: thanks, "hasil akan dihubungi melalui WhatsApp"; never a score.
+
+Robustness: the token and the current answers are kept in localStorage (key per token and section) so a refresh
+or a dropped connection loses nothing; on load, ujian_status decides where to resume. Sending retries with
+backoff on network errors (the call is idempotent) and shows "Menyambung ulang…" while it does; the countdown
+uses the server's sisa_detik at load and a monotonic local timer after that. Tab switches
+(visibilitychange to hidden) are counted and sent as p_pindah_tab. Text selection, copy and the context menu
+are disabled on questions (a deterrent only). Tables in questions render as real tables with their own
+horizontal scroll. Symbols such as ● ○ ■ □ ▲ △ must render large and clear.
+
+## Tools and tests
+
+- `db/skema.sql`: everything above, re-runnable (create if not exists / create or replace; drop-and-recreate of
+  the functions), no question text.
+- `db/contoh.sql`: an invented mini test (2 questions per section, obviously fake) and gelombang 'UJICOBA',
+  used by tests only.
+- `tools/buat-seed.mjs <soal.json> <keluar.sql> <KODE> <nama gelombang>`: turns the private question file into
+  seed SQL (delete-and-insert of bagian and soal inside one transaction, upsert of the gelombang). Input format:
+  {numerik: [mc], penalaran: [mc], teliti: [{id, kiri, kanan, sama}], arsip: [mc], sikap: [{id, teks, opsi, skor}],
+  tulis: [{id, teks, rubrik, contoh_baik, contoh_lemah}]} where mc = {id, teks, tabel?, opsi, kunci}; other
+  keys (cadangan, pembahasan, ...) are ignored. Sections, in order, with seconds and weights:
+  numerik "Logika berhitung" pg 360 s 30; penalaran "Penalaran" pg 240 s 25; teliti "Ketelitian" pasangan 60 s
+  10; arsip "Rekap dan pengarsipan" pg 240 s 20; sikap "Sikap kerja" sikap 120 s 10; tulis "Jawaban tertulis"
+  tulis 180 s 5. Each with a short Indonesian petunjuk.
+- `tools/server-lokal.mjs`: a tiny local stand-in for PostgREST for tests: serves `web/` and maps
+  POST /rest/v1/rpc/<fn> with a JSON body to `select public.<fn>(named args)` on the local database, executed
+  after `set role anon`, so tests exercise the same privileges as production.
+- `tests/db.test.mjs` (node:test + pg): the contract above, including: anon cannot read any `ujian` table or
+  view; no API answer contains "kunci", "skor", "rubrik", "poin"; order enforcement; resume keeps the clock;
+  idempotent send; late and too-late sends; duplicate phone; scoring of each kind; v_hasil arithmetic on a worked
+  example; two concurrent sends.
+- `tests/web.test.mjs` (Playwright against server-lokal): a full run on a phone viewport, a refresh in the
+  middle of a section (answers and clock survive), the automatic send at time-out, a duplicate registration,
+  a wrong code, a network failure during send followed by a successful retry.
+- Local PostgreSQL 16 for tests: `node /home/user/POS-INDO-HPL/tools/pg-lokal.mjs pastikan` starts it on
+  127.0.0.1:54329; `node /home/user/POS-INDO-HPL/tools/pg-lokal.mjs url ujian_uji` prints a connection string
+  (create the database `ujian_uji` first; never touch the POS databases posdb / pos_templat). Locally the roles
+  `anon`, `authenticated`, `service_role` do not exist: the test setup creates them (nologin) before the schema.
+  `pg` and `playwright` resolve from /home/user/POS-INDO-HPL/node_modules or globally; do not add dependencies
+  unless needed (a package.json with "type":"module" and scripts test:db, test:web is fine).
