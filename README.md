@@ -16,7 +16,7 @@ only in the database; their source files belong in `private/` (git-ignored). The
 
 | Path | What it is |
 |---|---|
-| `db/skema.sql` | Tables (schema `ujian`), views for the owner and grader, the six API functions (schema `public`), privileges. Re-runnable. |
+| `db/skema.sql` | Tables (schema `ujian`), views for the owner and grader, the six API functions (schema `public`), the owner's recovery function (schema `ujian`), privileges. Re-runnable. |
 | `db/contoh.sql` | Invented mini test (2 questions per section) and batch `UJICOBA`, for tests. Generated from `tests/contoh-soal.json`. |
 | `tools/buat-seed.mjs` | Turns a question file (JSON) into seed SQL. |
 | `tools/server-lokal.mjs` | Local stand-in for Supabase's API: serves `web/` and `/rest/v1/rpc/<fn>` as role `anon`. |
@@ -56,8 +56,12 @@ The candidate link is `<address of the app>?k=KODE`.
 
 ## Deploying the database (Supabase)
 
-1. In the Supabase SQL editor, run `db/skema.sql`. Running it again later is safe: tables are kept, views,
-   functions and privileges are recreated.
+1. In the Supabase SQL editor, run `db/skema.sql`. Running it again later is safe: tables and their data are
+   kept (new columns are added), views, functions and privileges are recreated, and every stored `hp_norm` is
+   brought up to the current phone rule. If two candidates of one batch would end up with the same number,
+   the earlier registration gets it and the other row is left as it was, with a NOTICE naming its id. The
+   file also makes functions created later stay closed: no execute for `anon`, `authenticated` or PUBLIC
+   until granted on purpose.
 2. Leave the Data API's exposed schemas as they are (`public`). Never add `ujian` there.
 3. Make the seed from the private question file and run the output in the SQL editor:
    `node tools/buat-seed.mjs private/soal.json private/seed.sql KODE "Nama gelombang"`.
@@ -70,9 +74,26 @@ The candidate link is `<address of the app>?k=KODE`.
 
 With the SQL editor or the service role key (never in the browser):
 
-- `select * from ujian.v_belum_dinilai` lists finished candidates whose written answer is not graded yet,
-  with the question, rubric and their text.
+- `select * from ujian.v_belum_dinilai` lists complete candidates whose written answer is not graded yet,
+  with the question, rubric and their text. Complete (`tuntas` in `v_hasil`) means the candidate pressed the
+  final button, or every section was sent or its time plus the 2-minute grace has passed (a phone that died
+  at the end still gets graded).
 - The grader writes one row per candidate into `ujian.penilaian` (`skor_tulis` 0..4, `alasan_tulis`,
   `ringkasan`, `kekuatan`, `perhatian`, `rekomendasi` = `lanjut` / `pertimbangkan` / `tidak`).
 - `select * from ujian.v_hasil order by total desc` gives per-section points and weighted scores, the total,
-  lateness, tab switches and minutes used, next to the grader's notes.
+  `tuntas`, lateness, tab switches and minutes used, next to the grader's notes.
+
+### A candidate who must start again
+
+A candidate who lost their token (another phone, cleared browser) cannot register again with the same phone
+number in the same batch. The same browser can: it repeats its registration with its own `klien_id` and gets
+its token back. Otherwise, after checking who it is, remove the registration in the SQL editor (or with the
+service role key):
+
+```sql
+select ujian.atur_ulang_peserta('KODE', '0812 3456 7890');  -- returns 1 when a candidate was removed, else 0
+```
+
+The phone may be written in any form (`0812…`, `+62 812…`, `+62 (0)812…`). This deletes the candidate with all
+their answers, sections and grading, so they start from zero with a new registration. It cannot be undone.
+The function is not reachable from the browser.

@@ -140,6 +140,32 @@ async function sebagai(peran, sql, params = [], simpan = false) {
 
 const ditolak = (kode) => ({ ok: false, kode });
 
+/** [[kode, petunjuk], ...] of every section, in order, straight from the table. */
+async function petunjukDb() {
+  return (await pool.query("select kode, petunjuk from ujian.bagian order by urut")).rows.map((x) => [x.kode, x.petunjuk]);
+}
+
+/** The phone rule before revision 2 (digits only, then one leading 62 or one leading 0 removed): old rows. */
+function hpNormLama(hp) {
+  const d = hp.replace(/[^0-9]/g, "");
+  return d.startsWith("62") ? d.slice(2) : d.startsWith("0") ? d.slice(1) : d;
+}
+
+/** Runs SQL on its own connection and returns the notices it raised. */
+async function denganNotice(sql, klien = null) {
+  const c = klien ?? (await pool.connect());
+  const notice = [];
+  const dengar = (m) => notice.push(m.message);
+  c.on("notice", dengar);
+  try {
+    await c.query(sql);
+  } finally {
+    c.removeListener("notice", dengar);
+    if (!klien) c.release();
+  }
+  return notice;
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // Setup
 // ---------------------------------------------------------------------------------------------------------
@@ -328,12 +354,36 @@ describe("hak akses", () => {
     }
   });
 
-  test("service_role reads every table and view but writes only penilaian", async () => {
+  test("service_role reads every table and view but writes only penilaian (and deletes peserta, for recovery)", async () => {
     for (const nama of [...TABEL, ...VIEW]) await sebagai("service_role", `select * from ujian.${nama} limit 1`);
     await assert.rejects(
       sebagai("service_role", "update ujian.peserta set nama = 'x'"), (e) => e.code === "42501");
     await assert.rejects(
-      sebagai("service_role", "delete from ujian.jawaban"), (e) => e.code === "42501");
+      sebagai("service_role", "insert into ujian.peserta (gelombang) values ('UJICOBA')"), (e) => e.code === "42501");
+    for (const nama of TABEL.filter((t) => !["peserta", "penilaian"].includes(t))) {
+      await assert.rejects(sebagai("service_role", `delete from ujian.${nama}`), (e) => e.code === "42501", nama);
+    }
+    const hak = await pool.query(
+      `select c.relname, a.privilege_type from pg_class c join pg_namespace n on n.oid = c.relnamespace
+         cross join aclexplode(c.relacl) a
+        where n.nspname = 'ujian' and a.grantee = 'service_role'::regrole and a.privilege_type <> 'SELECT'
+        order by 1, 2`);
+    assert.deepEqual(hak.rows.map((r) => `${r.relname}:${r.privilege_type}`),
+      ["penilaian:DELETE", "penilaian:INSERT", "penilaian:UPDATE", "peserta:DELETE"]);
+  });
+
+  test("revision 2: a function created in public later is not executable by anon or authenticated", async () => {
+    await pool.query("create function public.zz_fungsi_kemudian() returns int language sql as 'select 1'");
+    try {
+      const r = await pool.query(
+        `select has_function_privilege('anon', 'public.zz_fungsi_kemudian()', 'execute') as anon,
+                has_function_privilege('authenticated', 'public.zz_fungsi_kemudian()', 'execute') as auth,
+                exists (select 1 from pg_proc p cross join aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+                         where p.oid = 'public.zz_fungsi_kemudian()'::regprocedure and a.grantee = 0) as untuk_public`);
+      assert.deepEqual(r.rows[0], { anon: false, auth: false, untuk_public: false });
+    } finally {
+      await pool.query("drop function public.zz_fungsi_kemudian()");
+    }
   });
 });
 
@@ -348,7 +398,13 @@ describe("ujian_info", () => {
     assert.equal(r.gelombang, "Uji coba (contoh)");
     assert.equal(r.total_detik, 1200);
     assert.deepEqual(r.bagian.map((b) => b.kode), URUTAN);
-    assert.deepEqual(r.bagian[0], { kode: "numerik", urut: 1, judul: "Logika berhitung", jenis: "pg", jumlah: 2, detik: 360 });
+    assert.deepEqual(r.bagian[0], { kode: "numerik", urut: 1, judul: "Logika berhitung", jenis: "pg", jumlah: 2, detik: 360,
+      petunjuk: "Hitung dengan teliti, lalu pilih satu jawaban yang paling tepat. Boleh menghitung di kertas coretan." });
+  });
+
+  test("revision 2: every section carries its petunjuk, as stored", async () => {
+    const r = await api("ujian_info", { p_kode: "UJICOBA" });
+    assert.deepEqual(r.bagian.map((b) => [b.kode, b.petunjuk]), await petunjukDb());
   });
 
   test("unknown, inactive, empty and null codes get the same refusal", async () => {
@@ -376,7 +432,7 @@ describe("ujian_daftar", () => {
     assert.equal(p.selesai_at, null);
   });
 
-  test("hp normalisation: digits only, a leading 62 or 0 removed", async () => {
+  test("hp normalisation: digits only, leading zeros, one leading 62, leading zeros again", async () => {
     for (const [hp, norm] of [
       ["0812 3499 0002", "81234990002"],
       ["(0812) 3499.0003", "81234990003"],
@@ -384,11 +440,71 @@ describe("ujian_daftar", () => {
       ["81234990005", "81234990005"],
       ["0812345678", "812345678"], // 9 digits: the minimum
       ["+62 8123 4567 8901 2", "8123456789012"], // 13 digits: the maximum
+      ["+62 0812 3499 0006", "81234990006"],
+      ["+62 (0)812 3499 0007", "81234990007"],
+      ["0062 812 3499 0008", "81234990008"],
+      ["00812 3499 0009", "81234990009"],
+      ["62 62 812 3499 01", "62812349901"], // only one 62 is removed
     ]) {
       const token = await daftar({ hp });
       const r = await pool.query("select hp_norm from ujian.peserta where token = $1", [token]);
       assert.equal(r.rows[0].hp_norm, norm, hp);
     }
+  });
+
+  test("revision 2: 0812.., 62812.., +62 0812.., +62 (0)812.. and 0062 812.. are one candidate", async () => {
+    await daftar({ hp: "0812 3466 0001" });
+    for (const hp of ["6281234660001", "+62 0812 3466 0001", "+62 (0)812 3466 0001", "0062 812 3466 0001", "00812-3466-0001"]) {
+      assert.deepEqual(await api("ujian_daftar", { p_kode: "UJICOBA", p_data: dataPeserta({ hp }) }), ditolak("SUDAH_TERDAFTAR"), hp);
+    }
+    // 9..13 digits are counted after the normalisation.
+    for (const hp of ["0062 0812 345 67", "+62 (0)81234567"]) {
+      assert.deepEqual(await api("ujian_daftar", { p_kode: "UJICOBA", p_data: dataPeserta({ hp }) }),
+        { ok: false, kode: "DATA_TIDAK_VALID", kolom: "hp" }, hp);
+    }
+  });
+
+  test("revision 2: klien_id must be a uuid when present; it is stored", async () => {
+    for (const klien_id of ["bukan-uuid", "", "  ", 5, true, {}, [], "123e4567-e89b-12d3-a456-42661417400",
+      "{123e4567-e89b-12d3-a456-426614174000}", "123e4567e89b12d3a456426614174000"]) {
+      assert.deepEqual(await api("ujian_daftar", { p_kode: "UJICOBA", p_data: dataPeserta({ klien_id }) }),
+        { ok: false, kode: "DATA_TIDAK_VALID", kolom: "klien_id" }, JSON.stringify(klien_id));
+    }
+    const k = crypto.randomUUID();
+    const t1 = await daftar({ klien_id: k.toUpperCase() });
+    const t2 = await daftar({ klien_id: null });
+    const t3 = await daftar({ klien_id: undefined });
+    const r = await pool.query("select token, klien_id from ujian.peserta where token = any($1::uuid[])", [[t1, t2, t3]]);
+    const per = Object.fromEntries(r.rows.map((x) => [x.token, x.klien_id]));
+    assert.deepEqual([per[t1], per[t2], per[t3]], [k, null, null]);
+  });
+
+  test("revision 2: a repeat with the same klien_id returns the first token and changes nothing", async () => {
+    const k = crypto.randomUUID();
+    const data = dataPeserta({ klien_id: k, hp: "0812 3466 0101" });
+    const token = await daftar(data);
+    const sebelum = (await pool.query("select * from ujian.peserta where token = $1", [token])).rows[0];
+    // The same request again, also with another spelling of the phone, other data or the upper-case uuid.
+    for (const lebih of [{}, { hp: "+62 (0)812-3466-0101" }, { nama: "Nama Lain", sekolah: "SMK Lain" }, { klien_id: k.toUpperCase() }]) {
+      assert.deepEqual(await api("ujian_daftar", { p_kode: " ujicoba", p_data: { ...data, ...lebih } }), { ok: true, token },
+        JSON.stringify(lebih));
+    }
+    const sesudah = await pool.query("select * from ujian.peserta where gelombang = 'UJICOBA' and hp_norm = '81234660101'");
+    assert.deepEqual(sesudah.rows, [sebelum]);
+    // Another klien_id, or none, is SUDAH_TERDAFTAR and never shows the token.
+    for (const klien_id of [crypto.randomUUID(), null, undefined]) {
+      const r = await api("ujian_daftar", { p_kode: "UJICOBA", p_data: { ...data, klien_id } });
+      assert.deepEqual(r, ditolak("SUDAH_TERDAFTAR"));
+      assert.ok(!JSON.stringify(r).includes(token));
+    }
+    // A first registration without klien_id can never be repeated.
+    const tanpa = dataPeserta({ hp: "0812 3466 0102" });
+    await daftar(tanpa);
+    assert.deepEqual(await api("ujian_daftar", { p_kode: "UJICOBA", p_data: { ...tanpa, klien_id: k } }),
+      ditolak("SUDAH_TERDAFTAR"));
+    // Another batch is another registration, even from the same browser.
+    const lain = await daftar(data, "UJIKEDUA");
+    assert.notEqual(lain, token);
   });
 
   test("boundary values that are valid", async () => {
@@ -465,7 +581,9 @@ describe("ujian_status", () => {
     assert.deepEqual(r.bagian.map((b) => [b.kode, b.status, b.sisa_detik, b.jumlah]),
       URUTAN.map((k) => [k, "belum", DETIK[k], 2]));
     assert.deepEqual(Object.keys(r.bagian[0]).sort(),
-      ["detik", "jenis", "judul", "jumlah", "kode", "sisa_detik", "status", "urut"]);
+      ["detik", "jenis", "judul", "jumlah", "kode", "petunjuk", "sisa_detik", "status", "urut"]);
+    // Revision 2: the instructions are there before the section's clock starts.
+    assert.deepEqual(r.bagian.map((b) => [b.kode, b.petunjuk]), await petunjukDb());
   });
 });
 
@@ -754,6 +872,17 @@ describe("concurrency", () => {
     assert.deepEqual(r.map((x) => x.ok).sort(), [false, true]);
     assert.deepEqual(r.find((x) => !x.ok), ditolak("SUDAH_TERDAFTAR"));
   });
+
+  test("revision 2: two concurrent registrations with one phone and one klien_id: both ok, one token", async () => {
+    for (let i = 0; i < 5; i++) {
+      const data = dataPeserta({ klien_id: crypto.randomUUID() });
+      const r = await Promise.all([1, 2].map(() => api("ujian_daftar", { p_kode: "UJICOBA", p_data: data })));
+      assert.equal(r[0].ok && r[1].ok, true, JSON.stringify(r));
+      assert.equal(r[0].token, r[1].token);
+      const n = await pool.query("select count(*)::int as n from ujian.peserta where klien_id = $1", [data.klien_id]);
+      assert.equal(n.rows[0].n, 1);
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------------------------------------
@@ -806,6 +935,7 @@ describe("v_hasil and v_belum_dinilai", () => {
     assert.deepEqual([h.poin_tulis, h.maks_tulis, h.skor_tulis_bobot, h.skor_tulis], [null, "4", null, null]);
     assert.equal(h.total, "54.17");
     assert.equal(h.tulis_dinilai, false);
+    assert.equal(h.tuntas, true);
     assert.ok(Number(h.telat_detik_total) >= 15 && Number(h.telat_detik_total) <= 17, h.telat_detik_total);
     assert.equal(h.pindah_tab_total, "3");
     assert.ok(Number(h.menit_dipakai) >= 4.2 && Number(h.menit_dipakai) <= 4.4, h.menit_dipakai);
@@ -823,6 +953,49 @@ describe("v_hasil and v_belum_dinilai", () => {
     assert.deepEqual([h.skor_numerik, h.poin_penalaran, h.maks_penalaran, h.skor_penalaran, h.total],
       ["30.00", "0", "2", "0.00", "30.00"]);
     assert.equal(h.selesai_at, null);
+    assert.equal(h.tuntas, false);
+  });
+
+  test("revision 2: tuntas = selesai_at set or every section selesai (sent, or time plus grace passed)", async () => {
+    const tuntas = async (token) =>
+      (await sebagai("service_role", "select tuntas from ujian.v_hasil where peserta_id = $1", [await idPeserta(token)]))
+        .rows[0].tuntas;
+    const diBelumDinilai = async (token) =>
+      (await sebagai("service_role", "select soal_id, jawaban_teks from ujian.v_belum_dinilai where peserta_id = $1 order by urut",
+        [await idPeserta(token)])).rows;
+
+    // Every section sent, but ujian_selesai never called (the phone died at the end).
+    const semuaKirim = await daftar();
+    await kerjakan(semuaKirim, URUTAN, { tulis: { cw1: { teks: "Contoh terkirim" } } });
+    assert.equal(await tuntas(semuaKirim), true);
+    assert.deepEqual(await diBelumDinilai(semuaKirim), [
+      { soal_id: "cw1", jawaban_teks: "Contoh terkirim" }, { soal_id: "cw2", jawaban_teks: "" }]);
+
+    // The last section started and never sent: complete only once its time plus the 120 s grace has passed.
+    const habis = await daftar();
+    await kerjakan(habis, URUTAN.slice(0, 5));
+    await mulai(habis, "tulis");
+    await geser(habis, "tulis", 180 + 119);
+    assert.equal(await tuntas(habis), false);
+    assert.deepEqual(await diBelumDinilai(habis), []);
+    await geser(habis, "tulis", 2);
+    assert.equal((await status(habis)).bagian.at(-1).status, "selesai");
+    assert.equal(await tuntas(habis), true);
+    assert.deepEqual(await diBelumDinilai(habis), [{ soal_id: "cw1", jawaban_teks: "" }, { soal_id: "cw2", jawaban_teks: "" }]);
+
+    // Registered only, or one section still to come: not complete, not listed.
+    const baru = await daftar();
+    assert.equal(await tuntas(baru), false);
+    const separuh = await daftar();
+    await kerjakan(separuh, URUTAN.slice(0, 5));
+    assert.equal(await tuntas(separuh), false);
+    assert.deepEqual(await diBelumDinilai(separuh), []);
+
+    // A graded candidate leaves the list but stays tuntas.
+    await sebagai("service_role", "insert into ujian.penilaian (peserta_id, skor_tulis) values ($1, 2)",
+      [await idPeserta(semuaKirim)], true);
+    assert.deepEqual(await diBelumDinilai(semuaKirim), []);
+    assert.equal(await tuntas(semuaKirim), true);
   });
 
   test("v_belum_dinilai lists finished, ungraded candidates with question, rubric and their text", async () => {
@@ -834,10 +1007,10 @@ describe("v_hasil and v_belum_dinilai", () => {
       ["cw2", "CONTOH: Apa yang Anda lakukan jika satu dokumen tidak ketemu?",
         ["CONTOH kriteria tiga"], "CONTOH jawaban baik dua", "Saya cari di map lain.", "Citra Contoh"],
     ]);
-    // Unfinished candidates are not listed.
+    // Only complete (tuntas) candidates are listed.
     const semua = await pool.query(
-      `select distinct v.peserta_id from ujian.v_belum_dinilai v join ujian.peserta p on p.id = v.peserta_id
-        where p.selesai_at is null`);
+      `select distinct v.peserta_id from ujian.v_belum_dinilai v join ujian.v_hasil h on h.peserta_id = v.peserta_id
+        where not h.tuntas`);
     assert.equal(semua.rowCount, 0);
   });
 
@@ -867,6 +1040,163 @@ describe("v_hasil and v_belum_dinilai", () => {
       (e) => e.code === "23514");
     await assert.rejects(sebagai("service_role", "insert into ujian.penilaian (peserta_id, rekomendasi) values ($1, 'mungkin')", [id]),
       (e) => e.code === "23514");
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------
+// Revision 2: owner recovery, and skema.sql applied again over existing data
+// ---------------------------------------------------------------------------------------------------------
+
+describe("revision 2: ujian.atur_ulang_peserta (owner recovery)", () => {
+  const aturUlang = async (gelombang, hp) =>
+    (await sebagai("service_role", "select ujian.atur_ulang_peserta($1, $2) as n", [gelombang, hp], true)).rows[0].n;
+  const jumlahPeserta = async () => (await pool.query("select count(*)::int as n from ujian.peserta")).rows[0].n;
+
+  test("removes the candidate and all their rows; the person can register again", async () => {
+    const hp = "0812 3444 0001";
+    const token = await daftar({ hp });
+    const id = await idPeserta(token);
+    await kerjakan(token, ["numerik"], { numerik: { cn1: { pilih: 1 } } });
+    await mulai(token, "penalaran");
+    await pool.query("insert into ujian.penilaian (peserta_id, skor_tulis) values ($1, 1)", [id]);
+    const kedua = await daftar({ hp }, "UJIKEDUA");
+
+    // The phone in any spelling of the same rule; the batch code case- and space-insensitive.
+    assert.equal(await aturUlang(" ujicoba ", "+62 (0)812-3444-0001"), 1);
+    for (const [tabel, kolom] of [["peserta", "id"], ["sesi_bagian", "peserta_id"], ["jawaban", "peserta_id"], ["penilaian", "peserta_id"]]) {
+      const n = await pool.query(`select count(*)::int as n from ujian.${tabel} where ${kolom} = $1`, [id]);
+      assert.equal(n.rows[0].n, 0, tabel);
+    }
+    assert.deepEqual(await status(token), ditolak("TOKEN_SALAH"));
+    assert.equal((await status(kedua)).ok, true); // the same phone in another batch is untouched
+    const baru = await daftar({ hp });
+    assert.notEqual(baru, token);
+
+    // Nobody to remove: 0, and nothing changes.
+    const n = await jumlahPeserta();
+    for (const [g, h] of [["UJICOBA", "0812 3444 0099"], ["SALAH123", hp], [null, hp], ["UJICOBA", null], ["UJICOBA", ""]]) {
+      assert.equal(await aturUlang(g, h), 0, `${g} ${h}`);
+    }
+    assert.equal(await jumlahPeserta(), n);
+  });
+
+  test("lives in schema ujian, security invoker, executable by service_role only; anon cannot reach it", async () => {
+    const f = await pool.query(
+      `select p.prosecdef, p.proconfig, p.prorettype::regtype::text as hasil,
+              has_function_privilege('service_role', p.oid, 'execute') as service,
+              has_function_privilege('anon', p.oid, 'execute') as anon,
+              has_function_privilege('authenticated', p.oid, 'execute') as auth,
+              exists (select 1 from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a where a.grantee = 0) as untuk_public
+         from pg_proc p where p.oid = 'ujian.atur_ulang_peserta(text, text)'::regprocedure`);
+    assert.deepEqual(f.rows[0], { prosecdef: false, proconfig: ['search_path=""'], hasil: "integer",
+      service: true, anon: false, auth: false, untuk_public: false });
+    assert.equal((await pool.query("select count(*)::int as n from pg_proc where proname = 'atur_ulang_peserta'")).rows[0].n, 1);
+
+    const token = await daftar({ hp: "0812 3444 0002" });
+    for (const peran of ["anon", "authenticated"]) {
+      await assert.rejects(sebagai(peran, "select ujian.atur_ulang_peserta('UJICOBA', '081234440002')", [], true),
+        (e) => e.code === "42501", peran);
+    }
+    for (const fn of ["atur_ulang_peserta", "ujian.atur_ulang_peserta"]) {
+      const r = await panggilRpc(pool, fn, { p_gelombang: "UJICOBA", p_hp: "081234440002" });
+      assert.equal(r.status, 404, fn);
+      assert.equal(r.body.code, "PGRST202");
+    }
+    assert.equal((await status(token)).ok, true);
+  });
+});
+
+describe("revision 2: skema.sql applied again over existing data", () => {
+  test("stored hp_norm is recomputed; a clash keeps the earlier value and leaves the other row with a notice", async () => {
+    // Rows stored under the earlier rule (batch UJIKEDUA): [label, hp, daftar_at].
+    const baris = [
+      ["a", "+62 (0)812 3455 0001", "2026-01-01T08:00:00+07:00"], // stale, the earlier of its pair: updated
+      ["b", "0062 812 3455 0001", "2026-01-01T09:00:00+07:00"], // stale, later, same new value: left, notice
+      ["c", "0812 3455 0002", "2026-01-01T10:00:00+07:00"], // already right: never changed
+      ["d", "+62 0812 3455 0002", "2026-01-01T07:00:00+07:00"], // stale, its new value is held by c: left, notice
+      ["e", "+62 (0)812 3455 0003", "2026-01-01T11:00:00+07:00"], // stale, no clash: updated
+    ];
+    const id = {};
+    for (const [label, hp, waktu] of baris) {
+      const r = await pool.query(
+        `insert into ujian.peserta (gelombang, nama, hp, hp_norm, sekolah, tahun_lulus, setuju, daftar_at)
+         values ('UJIKEDUA', 'Peserta Lama', $1, $2, 'SMK Contoh', 2024, true, $3) returning id`,
+        [hp, hpNormLama(hp), waktu]);
+      id[label] = r.rows[0].id;
+    }
+    const hpNorm = async () => {
+      const r = await pool.query("select id, hp_norm from ujian.peserta where id = any($1::uuid[])", [Object.values(id)]);
+      const per = Object.fromEntries(r.rows.map((x) => [x.id, x.hp_norm]));
+      return Object.fromEntries(Object.entries(id).map(([label, i]) => [label, per[i]]));
+    };
+    const harapan = {
+      a: "81234550001", b: "06281234550001", c: "81234550002", d: "081234550002", e: "81234550003",
+    };
+    try {
+      const skema = fs.readFileSync(path.join(AKAR, "db/skema.sql"), "utf8");
+      for (let kali = 0; kali < 2; kali++) {
+        const notice = await denganNotice(skema);
+        assert.deepEqual(await hpNorm(), harapan);
+        for (const label of ["b", "d"]) assert.equal(notice.filter((m) => m.includes(id[label])).length, 1, label);
+        for (const label of ["a", "c", "e"]) assert.equal(notice.filter((m) => m.includes(id[label])).length, 0, label);
+      }
+      for (const hp of ["0812 3455 0001", "0812 3455 0002", "0812 3455 0003"]) {
+        assert.deepEqual(await api("ujian_daftar", { p_kode: "UJIKEDUA", p_data: dataPeserta({ hp }) }),
+          ditolak("SUDAH_TERDAFTAR"), hp);
+      }
+    } finally {
+      await pool.query("delete from ujian.peserta where id = any($1::uuid[])", [Object.values(id)]);
+    }
+  });
+
+  test("skema.sql upgrades the reviewed version (256b683) in place: data kept, new column, new rule", async (t) => {
+    const lama = spawnSync("git", ["-C", AKAR, "show", "256b683:db/skema.sql"], { encoding: "utf8" });
+    if (lama.status !== 0) {
+      t.skip("the git history with commit 256b683 is not available");
+      return;
+    }
+    const uAdmin = new URL(URL_DB);
+    const namaLama = `${decodeURIComponent(uAdmin.pathname.slice(1))}_lama`;
+    uAdmin.pathname = "/postgres";
+    const uLama = new URL(URL_DB);
+    uLama.pathname = `/${namaLama}`;
+    const admin = new pg.Client({ connectionString: uAdmin.toString() });
+    await admin.connect();
+    let c;
+    try {
+      await admin.query(`drop database if exists "${namaLama}" with (force)`);
+      await admin.query(`create database "${namaLama}"`);
+      c = new pg.Client({ connectionString: uLama.toString() });
+      await c.connect();
+      await c.query(lama.stdout);
+      await c.query(fs.readFileSync(path.join(AKAR, "db/contoh.sql"), "utf8"));
+      const panggil = async (sql, params) => (await c.query(`select ${sql} as r`, params)).rows[0].r;
+      const p1 = await panggil("public.ujian_daftar('UJICOBA', $1::jsonb)", [JSON.stringify(dataPeserta({ hp: "0812 3433 0001" }))]);
+      const p2 = await panggil("public.ujian_daftar('UJICOBA', $1::jsonb)", [JSON.stringify(dataPeserta({ hp: "+62 0812 3433 0002" }))]);
+      assert.equal(p1.ok && p2.ok, true);
+      await panggil("public.ujian_mulai_bagian($1, 'numerik')", [p1.token]);
+      await panggil("public.ujian_kirim_bagian($1, 'numerik', $2::jsonb, 0)", [p1.token, JSON.stringify({ cn1: { pilih: 1 } })]);
+      assert.equal((await c.query("select hp_norm from ujian.peserta where token = $1", [p2.token])).rows[0].hp_norm,
+        "081234330002"); // the earlier rule
+
+      const skema = fs.readFileSync(path.join(AKAR, "db/skema.sql"), "utf8");
+      await c.query(skema);
+      await c.query(skema);
+      const p = await c.query("select token, hp_norm, klien_id from ujian.peserta order by daftar_at");
+      assert.deepEqual(p.rows.map((r) => [r.token, r.hp_norm, r.klien_id]),
+        [[p1.token, "81234330001", null], [p2.token, "81234330002", null]]);
+      assert.equal((await c.query("select count(*)::int as n from ujian.jawaban")).rows[0].n, 2);
+      const st = await panggil("public.ujian_status($1)", [p1.token]);
+      assert.deepEqual(st.bagian.slice(0, 2).map((b) => [b.kode, b.status, typeof b.petunjuk]),
+        [["numerik", "selesai", "string"], ["penalaran", "belum", "string"]]);
+      assert.deepEqual(await panggil("public.ujian_daftar('UJICOBA', $1::jsonb)", [JSON.stringify(dataPeserta({ hp: "0812 3433 0002" }))]),
+        ditolak("SUDAH_TERDAFTAR"));
+      assert.deepEqual((await c.query("select tuntas from ujian.v_hasil order by daftar_at")).rows, [{ tuntas: false }, { tuntas: false }]);
+    } finally {
+      await c?.end();
+      await admin.query(`drop database if exists "${namaLama}" with (force)`);
+      await admin.end();
+    }
   });
 });
 

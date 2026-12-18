@@ -2,7 +2,10 @@
 // arguments as the JSON body. No supabase-js and no third-party script, so the app runs from any static host.
 import config from "./config.js";
 
-/** No answer, or a temporary server error: the call may be repeated (all calls but ujian_daftar are idempotent). */
+/**
+ * No answer, or a temporary server error: the call may be repeated (every call is idempotent; ujian_daftar is
+ * when it carries the browser's klien_id).
+ */
 export class GalatJaringan extends Error {}
 
 /** A definite error answer from the API layer (HTTP 4xx): repeating it will not help. */
@@ -67,17 +70,20 @@ const tidur = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /**
  * Repeats an idempotent call on network errors with a growing pause (1 s, 2 s, 4 s, ... up to 10 s), without
- * a limit: the server decides when it is too late. saatMenunggu() runs before each pause.
+ * a limit: the server decides when it is too late. saatMenunggu() runs before each pause. When masihPerlu()
+ * is given and returns false (checked before and after each pause), the call is given up and null returned.
  */
-export async function panggilUlang(fn, args, { saatMenunggu } = {}) {
+export async function panggilUlang(fn, args, { saatMenunggu, masihPerlu } = {}) {
   let jeda = JEDA_AWAL_MS;
   for (;;) {
     try {
       return await panggil(fn, args);
     } catch (e) {
       if (!(e instanceof GalatJaringan)) throw e;
+      if (masihPerlu && !masihPerlu()) return null;
       saatMenunggu?.();
       await tidur(jeda);
+      if (masihPerlu && !masihPerlu()) return null;
       jeda = Math.min(jeda * 2, JEDA_MAKS_MS);
     }
   }

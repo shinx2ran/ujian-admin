@@ -161,6 +161,26 @@ async function tungguSampai(fn, pesan, ms = 10000) {
   }
 }
 
+/** Calls the API like the browser does (through server-lokal, as role anon). */
+async function rpc(fn, args) {
+  const r = await fetch(`${dasar}/rest/v1/rpc/${fn}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(args),
+  });
+  assert.equal(r.status, 200, fn);
+  return r.json();
+}
+
+/** Sends every section that is not yet sent (blank) and finishes the test, without the browser. */
+async function selesaikanLewatApi(token) {
+  for (const kode of ["numerik", "penalaran", "teliti", "arsip", "sikap", "tulis"]) {
+    assert.equal((await rpc("ujian_mulai_bagian", { p_token: token, p_bagian: kode })).ok, true, kode);
+    assert.equal((await rpc("ujian_kirim_bagian", { p_token: token, p_bagian: kode, p_jawaban: {}, p_pindah_tab: 0 })).ok, true, kode);
+  }
+  assert.equal((await rpc("ujian_selesai", { p_token: token })).ok, true);
+}
+
 async function hook(jalur, body) {
   const r = await fetch(`${dasar}/__uji/${jalur}`, { method: "POST", body: JSON.stringify(body) });
   assert.equal(r.status, 200);
@@ -292,6 +312,11 @@ describe("aplikasi peserta", () => {
     // numerik (pg, with a table in question 2)
     await judul(page, "Logika berhitung").waitFor();
     assert.match(await page.locator("main").textContent(), /Bagian 1 dari 6/);
+    assert.match(
+      await page.locator("main").textContent(),
+      /Boleh menghitung di kertas coretan\./,
+      "the intro card shows the section's own instructions before the clock starts",
+    );
     await cekLebar(page, "pengantar");
     await mulaiBagian(page, "Logika berhitung");
     assert.equal(await page.locator("#bilah").isVisible(), true);
@@ -320,6 +345,8 @@ describe("aplikasi peserta", () => {
     await kirim(page);
 
     // teliti (pasangan)
+    await judul(page, "Ketelitian").waitFor();
+    assert.match(await page.locator("main").textContent(), /Tekan Sama jika keduanya persis sama/);
     await mulaiBagian(page, "Ketelitian");
     assert.equal(await page.locator(".pasangan").count(), 2);
     assert.equal(await page.locator("#bilah-posisi").textContent(), "Terjawab 0 dari 2");
@@ -368,7 +395,10 @@ describe("aplikasi peserta", () => {
     // finished
     await judul(page, "Terima kasih").waitFor();
     const akhir = await page.locator("main").textContent();
-    assert.match(akhir, /Hasil seleksi akan dihubungi melalui WhatsApp/);
+    assert.match(
+      akhir,
+      /Jawaban Anda sudah kami terima\. Panitia akan menghubungi Anda melalui WhatsApp untuk menyampaikan hasil seleksi\./,
+    );
     assert.doesNotMatch(akhir, /skor|nilai|poin|benar|salah|\d/i, "the finished screen shows no score");
     assert.equal(await page.locator("#bilah").isVisible(), false);
     await cekLebar(page, "selesai");
@@ -399,7 +429,7 @@ describe("aplikasi peserta", () => {
     await ctx.close();
   });
 
-  test("a refresh in the middle of a section keeps the answers, the position and the clock", async () => {
+  test("a refresh in the middle of a section keeps the answers, the position and the clock, and counts as leaving", async () => {
     const { ctx, page, galat, dialog } = await halamanBaru();
     await daftar(page);
     await tekan(page, "Mulai ujian");
@@ -427,7 +457,7 @@ describe("aplikasi peserta", () => {
     const j = await jawabanDb(token);
     assert.deepEqual(j.cn1.jawaban, { pilih: 2 });
     assert.deepEqual(j.cn2.jawaban, { pilih: null });
-    assert.equal((await sesiDb(token, "numerik")).pindah_tab, 2, "two tab switches; the reload is not one");
+    assert.equal((await sesiDb(token, "numerik")).pindah_tab, 3, "two tab switches plus one for the reload");
     assert.deepEqual(galat, []);
     await ctx.close();
   });
@@ -484,6 +514,17 @@ describe("aplikasi peserta", () => {
     assert.equal(await judul(dua.page, "Data diri").isVisible(), true);
     assert.equal(await tokenDari(dua.page), null);
     await dua.ctx.close();
+
+    // The browser's own check uses the same phone rule as the database: 0062 0857… is accepted and is
+    // then refused by the database as the same candidate.
+    const tiga = await halamanBaru();
+    await tiga.page.goto(`${dasar}/?k=UJICOBA`);
+    await judul(tiga.page, "Data diri").waitFor();
+    await isiData(tiga.page, { nama: "Peserta Ketiga", hp: `0062 ${hp.slice(0, 4)} ${hp.slice(4, 8)} ${hp.slice(8)}` });
+    await tekan(tiga.page, "Daftar");
+    await tiga.page.locator(".kotak-galat").filter({ hasText: PESAN_SUDAH_TERDAFTAR }).waitFor();
+    assert.equal((await tiga.page.locator("#hp-galat").textContent()).trim(), "");
+    await tiga.ctx.close();
   });
 
   test("a wrong code is refused; a correct code in lower case is accepted", async () => {
@@ -579,6 +620,176 @@ describe("aplikasi peserta", () => {
     await tekan(page, "Lanjut");
     await kirim(page);
     await judul(page, "Penalaran").waitFor();
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("a registration whose answer was lost is retried and gets the first token", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await page.goto(`${dasar}/?k=UJICOBA`);
+    await judul(page, "Data diri").waitFor();
+    const hp = await isiData(page);
+    // The server registers the candidate but the answer is lost.
+    await hook("putus", { kali: 1, setelah: true });
+    await tekan(page, "Daftar");
+    await page.locator("#sambung").filter({ hasText: "Menyambung ulang…" }).waitFor();
+    await judul(page, "Sebelum mulai").waitFor({ timeout: 15000 });
+    const token = await tokenDari(page);
+    const klien = await page.evaluate(() => JSON.parse(localStorage.getItem("ujian.klien")));
+    assert.match(klien, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    const r = await pool.query("select token::text as token, klien_id::text as klien from ujian.peserta where hp_norm = $1", [hp.slice(1)]);
+    assert.equal(r.rowCount, 1);
+    assert.equal(r.rows[0].token, token);
+    assert.equal(r.rows[0].klien, klien);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("when the page is visible again the clock is re-synced, and a failed sync is retried", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await daftar(page);
+    await tekan(page, "Mulai ujian");
+    await mulaiBagian(page, "Logika berhitung");
+    assert.ok((await detikTampil(page)) > 350);
+    const token = await tokenDari(page);
+    await hook("geser-waktu", { token, bagian: "numerik", detik: 100 });
+    await hook("putus", { kali: 1 }); // the first sync after the return fails
+    await sembunyikanTab(page);
+    await tungguSampai(async () => (await detikTampil(page)) <= 262, "countdown corrected after a failed sync", 6000);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("the clock is re-synced periodically, without any visibility change", async () => {
+    // Tests shorten the 30 s period through a window value; it can only make the period shorter.
+    const { ctx, page, galat } = await halamanBaru({ init: () => (window.__ujianSinkronMs = 1500) });
+    await daftar(page);
+    await tekan(page, "Mulai ujian");
+    await mulaiBagian(page, "Logika berhitung");
+    assert.ok((await detikTampil(page)) > 350);
+    const token = await tokenDari(page);
+    await hook("geser-waktu", { token, bagian: "numerik", detik: 100 });
+    await tungguSampai(async () => (await detikTampil(page)) <= 262, "countdown corrected by the periodic sync", 6000);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("the countdown also follows the wall clock when the monotonic timer stalls", async () => {
+    const { ctx, page, galat } = await halamanBaru({
+      init: () => {
+        const asli = performance.now.bind(performance);
+        let beku = null;
+        window.__bekukanPerformance = () => {
+          beku = asli();
+        };
+        performance.now = () => (beku ?? asli());
+      },
+    });
+    await daftar(page);
+    await tekan(page, "Mulai ujian");
+    await mulaiBagian(page, "Logika berhitung");
+    await page.evaluate(() => window.__bekukanPerformance());
+    const awal = await detikTampil(page);
+    await new Promise((r) => setTimeout(r, 3300));
+    const akhir = await detikTampil(page);
+    assert.ok(awal - akhir >= 2, `countdown moved with Date.now: ${awal} -> ${akhir}`);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("after finishing, another candidate can register on the same phone; not before", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    const LAIN = "Daftarkan peserta lain di HP ini";
+    const hp1 = await daftar(page, { nama: "Budi Contoh Uji" });
+    assert.equal(await page.getByRole("button", { name: LAIN }).count(), 0);
+    await tekan(page, "Mulai ujian");
+    await mulaiBagian(page, "Logika berhitung");
+    assert.equal(await page.locator("#bilah-nama").textContent(), "Budi");
+    assert.equal(await page.getByRole("button", { name: LAIN }).count(), 0);
+    const token1 = await tokenDari(page);
+
+    await selesaikanLewatApi(token1);
+    await page.reload();
+    await judul(page, "Terima kasih").waitFor();
+    await tekan(page, LAIN);
+    await judul(page, "Ujian Seleksi Admin").waitFor();
+    assert.equal(await page.getByLabel("Kode ujian").inputValue(), "UJICOBA");
+    assert.equal(new URL(page.url()).searchParams.get("k"), "UJICOBA");
+    assert.equal(await tokenDari(page), null);
+    await tekan(page, "Lanjut");
+    await judul(page, "Data diri").waitFor();
+    const hp2 = await isiData(page, { nama: "Sari Contoh Uji" });
+    await tekan(page, "Daftar");
+    await judul(page, "Sebelum mulai").waitFor();
+    const token2 = await tokenDari(page);
+    assert.notEqual(token2, token1);
+    const r = await pool.query(
+      "select hp_norm, token::text as token, klien_id::text as klien from ujian.peserta where hp_norm = any($1) order by daftar_at",
+      [[hp1.slice(1), hp2.slice(1)]],
+    );
+    assert.deepEqual(r.rows.map((x) => x.token), [token1, token2]);
+    assert.ok(r.rows[0].klien && r.rows[0].klien === r.rows[1].klien, "one browser id for both registrations");
+    await tekan(page, "Mulai ujian");
+    await mulaiBagian(page, "Logika berhitung");
+    assert.equal(await page.locator("#bilah-nama").textContent(), "Sari");
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("pasangan rows are compact at 320x568 and a double tap keeps the answer", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await daftar(page);
+    await tekan(page, "Mulai ujian");
+    for (const j of ["Logika berhitung", "Penalaran"]) {
+      await mulaiBagian(page, j);
+      await tekan(page, "Lanjut");
+      await kirim(page);
+    }
+    await mulaiBagian(page, "Ketelitian");
+    await page.setViewportSize({ width: 320, height: 568 });
+    const m = await page.evaluate(
+      () =>
+        new Promise((r) =>
+          requestAnimationFrame(() => {
+            const baris = [...document.querySelectorAll(".pasangan")].map((e) => e.getBoundingClientRect());
+            r({
+              layar: window.innerHeight,
+              bilah: document.getElementById("bilah").getBoundingClientRect().height,
+              jarak: baris[1].top - baris[0].top,
+              tombol: [...document.querySelectorAll(".pasangan .pilih, .petunjuk summary, .kirim-area button")].map(
+                (e) => e.getBoundingClientRect().height,
+              ),
+              lebar: [document.documentElement.scrollWidth, window.innerWidth],
+            });
+          }),
+        ),
+    );
+    const muat = (m.layar - m.bilah) / m.jarak;
+    assert.ok(muat >= 2.5, `rows below the bar: ${muat.toFixed(2)} (bar ${m.bilah}px, row pitch ${m.jarak}px)`);
+    assert.ok(m.tombol.length >= 5 && m.tombol.every((h) => h >= 44), `tap targets: ${m.tombol}`);
+    assert.ok(m.lebar[0] <= m.lebar[1], `horizontal scroll at 320 px (${m.lebar})`);
+    assert.equal(await page.locator(".pasangan .label-kecil").count(), 0, "no separate label lines");
+    if (process.env.UJIAN_LAYAR === "1") {
+      fs.mkdirSync(path.join(AKAR, "private"), { recursive: true });
+      await page.screenshot({ path: path.join(AKAR, "private/layar-pasangan-320.png") });
+    }
+
+    const baris = page.locator(".pasangan");
+    const sama = baris.nth(0).getByRole("button", { name: "Sama" });
+    const beda = baris.nth(0).getByRole("button", { name: "Beda" });
+    await sama.dblclick();
+    assert.equal(await sama.getAttribute("aria-pressed"), "true");
+    assert.equal(await page.locator("#bilah-posisi").textContent(), "Terjawab 1 dari 2");
+    await sama.click();
+    assert.equal(await sama.getAttribute("aria-pressed"), "true", "tapping the chosen button again keeps it");
+    await beda.click();
+    assert.equal(await beda.getAttribute("aria-pressed"), "true");
+    assert.equal(await sama.getAttribute("aria-pressed"), "false");
+    assert.equal(await page.locator("#bilah-posisi").textContent(), "Terjawab 1 dari 2");
+    const token = await tokenDari(page);
+    await kirim(page);
+    await judul(page, "Rekap dan pengarsipan").waitFor();
+    assert.deepEqual((await jawabanDb(token)).ct1.jawaban, { sama: false });
     assert.deepEqual(galat, []);
     await ctx.close();
   });

@@ -175,3 +175,28 @@ horizontal scroll. Symbols such as ● ○ ■ □ ▲ △ must render large and
     back from another site), the tab-switch counter is increased by one.
 11. **Wording.** Finished screen: "Terima kasih. Jawaban Anda sudah kami terima. Panitia akan menghubungi Anda
     melalui WhatsApp untuk menyampaikan hasil seleksi."
+
+## Revision 3 (after the re-check; these override the text above)
+
+1. **A wall-clock jump never ends a section by itself.** The countdown still shows the larger elapsed time, but
+   the automatic send fires only when the monotonic timer says the time is over, or when the server has just
+   confirmed it. When only the wall clock says 0, the app first re-syncs with the server (retry with backoff,
+   a few tries); on an answer it re-bases both timers (and sends only if the server says 0); if every try
+   fails (no network) it sends as before and the server decides.
+2. **A new person gets a new browser id.** "Daftarkan peserta lain di HP ini" also forgets `ujian.klien`, so the
+   next registration on that phone carries a fresh klien_id (the earlier candidate's token can no longer come
+   back by typing their number). After a successful registration the app routes by `ujian_status` (so a
+   returned old token of a finished test lands on the finished screen, not on "Sebelum mulai").
+3. **Instructions inside a section start closed.** The intro card already shows them before the clock starts;
+   inside the section the petunjuk box is closed by default (the candidate can open it). The intro card of a
+   pg section shows the section's petunjuk AND the line "Di dalam bagian ini Anda boleh kembali ke soal
+   sebelumnya."
+4. **Recovery also finds a stale row.** `ujian.atur_ulang_peserta` deletes every candidate of the batch whose
+   stored `hp_norm` OR whose raw `hp` normalised with `ujian._hp_norm` equals `ujian._hp_norm(p_hp)`; it
+   returns the number removed (can be more than 1).
+5. **Accepted as they are:** the phone rule merges a 062x landline with its local form (the form asks for a
+   WhatsApp number); the tab-switch counter can count one real leave twice (it is a hint for the owner, never
+   a score); the global `alter default privileges revoke execute on functions from public` (this Supabase
+   project holds nothing else); `service_role` may delete from `ujian.peserta`.
+6. **Key header.** The web app sends the publishable key in `apikey` and in `Authorization: Bearer`, exactly
+   as supabase-js does.

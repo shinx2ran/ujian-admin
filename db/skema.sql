@@ -58,8 +58,13 @@ create table if not exists ujian.peserta (
   user_agent text,
   daftar_at timestamptz not null default now(),
   selesai_at timestamptz,
+  klien_id uuid,
   constraint peserta_gelombang_hp_unik unique (gelombang, hp_norm)
 );
+
+-- Revision 2: the browser's own id (p_data.klien_id), so a lost registration answer can be retried.
+-- Added here too for databases created before the column existed.
+alter table ujian.peserta add column if not exists klien_id uuid;
 
 create table if not exists ujian.sesi_bagian (
   peserta_id uuid not null references ujian.peserta (id) on delete cascade,
@@ -114,6 +119,9 @@ drop function if exists public.ujian_status(uuid);
 drop function if exists public.ujian_mulai_bagian(uuid, text);
 drop function if exists public.ujian_kirim_bagian(uuid, text, jsonb, int);
 drop function if exists public.ujian_selesai(uuid);
+drop function if exists ujian.atur_ulang_peserta(text, text);
+drop function if exists ujian._tuntas(uuid, timestamptz);
+drop function if exists ujian._hp_norm(text);
 drop function if exists ujian._bagian_peserta(uuid, timestamptz);
 drop function if exists ujian._acak_opsi(uuid, text, jsonb);
 drop function if exists ujian._teks(jsonb);
@@ -126,7 +134,8 @@ drop function if exists ujian._teks(jsonb);
 -- 'belum' (not started), 'berjalan' (running), 'selesai' (sent, or its time plus the 120 s grace has passed).
 -- The 120 s grace lives only here; ujian_kirim_bagian relies on status 'berjalan'.
 create function ujian._bagian_peserta(p_peserta uuid, p_now timestamptz)
-returns table (kode text, urut int, judul text, jenis text, jumlah int, detik int, status text, sisa_detik int)
+returns table (kode text, urut int, judul text, petunjuk text, jenis text, jumlah int, detik int, status text,
+               sisa_detik int)
 language sql
 stable
 set search_path = ''
@@ -134,6 +143,7 @@ as $$
   select b.kode,
          b.urut,
          b.judul,
+         b.petunjuk,
          b.jenis,
          (select count(*)::int from ujian.soal s where s.bagian = b.kode and s.aktif),
          b.detik,
@@ -180,11 +190,59 @@ as $$
   select case when jsonb_typeof(p_nilai) = 'string' then btrim(p_nilai #>> '{}', E' \t\r\n') end
 $$;
 
+-- The one phone rule (revision 2; the web app has a copy): digits only, then leading zeros removed, then one
+-- leading 62, then leading zeros again. 0812.., 62812.., +62 0812.., +62 (0)812.. and 0062 812.. all give 812..
+-- Used by registration, by the owner's recovery function and to bring stored rows up to date below.
+create function ujian._hp_norm(p_hp text)
+returns text
+language sql
+immutable
+strict
+set search_path = ''
+as $$
+  select ltrim(regexp_replace(ltrim(regexp_replace(p_hp, '[^0-9]', '', 'g'), '0'), '^62', ''), '0')
+$$;
+
+-- Revision 2: a candidate is complete ('tuntas') at p_now when selesai_at is set or every section is 'selesai'
+-- in the sense of ujian._bagian_peserta (sent, or its time plus the grace has passed).
+create function ujian._tuntas(p_peserta uuid, p_now timestamptz)
+returns boolean
+language sql
+stable
+set search_path = ''
+as $$
+  select exists (select 1 from ujian.peserta p where p.id = p_peserta and p.selesai_at is not null)
+         or not exists (select 1 from ujian._bagian_peserta(p_peserta, p_now) x where x.status <> 'selesai')
+$$;
+
+-- Rows stored under an earlier phone rule are brought up to date, earliest registration first. A row whose
+-- new value is already held by another candidate of its batch keeps its stored value (a notice names it);
+-- a row that is already right is never changed.
+do $$
+declare
+  r record;
+begin
+  for r in
+    select p.id, p.gelombang, ujian._hp_norm(p.hp) as baru
+      from ujian.peserta p
+     where p.hp_norm is distinct from ujian._hp_norm(p.hp)
+     order by p.daftar_at, p.id
+  loop
+    begin
+      update ujian.peserta p set hp_norm = r.baru where p.id = r.id;
+    exception when unique_violation then
+      raise notice 'ujian.peserta %: hp_norm left unchanged, its new value is already used in batch %',
+        r.id, r.gelombang;
+    end;
+  end loop;
+end;
+$$;
+
 -- ---------------------------------------------------------------------------------------------------------
 -- Views for the owner and the grader (security_invoker: the caller's own privileges apply)
 -- ---------------------------------------------------------------------------------------------------------
 
--- One row per candidate. Per section: raw points (poin_*), maximum (maks_*) and weighted score (skor_*).
+-- One row per candidate. tuntas: complete (see ujian._tuntas). Per section: raw points (poin_*), maximum (maks_*) and weighted score (skor_*).
 --   pg:       sum(poin) / number of active questions * bobot          (1 point each)
 --   sikap:    sum(poin) / (3 * number of active questions) * bobot    (0..3 each)
 --   pasangan: greatest(sum(poin), 0) / number of active questions * bobot  (+1 right, -1 wrong, 0 blank)
@@ -248,6 +306,7 @@ select p.id as peserta_id,
        p.kota,
        p.daftar_at,
        p.selesai_at,
+       ujian._tuntas(p.id, now()) as tuntas,
        max(n.poin) filter (where n.kode = 'numerik') as poin_numerik,
        max(n.maks) filter (where n.kode = 'numerik') as maks_numerik,
        round(max(n.skor) filter (where n.kode = 'numerik'), 2) as skor_numerik,
@@ -289,8 +348,9 @@ select p.id as peserta_id,
   left join sinyal si on si.peserta_id = p.id
  group by p.id, pn.peserta_id, si.telat_detik_total, si.pindah_tab_total, si.menit_dipakai, si.bagian_terkirim;
 
--- Finished candidates (selesai_at set) without a penilaian row: one row per active written question, with
--- the question, its rubric and examples, and the candidate's text. The grader's work list.
+-- Complete candidates (tuntas: selesai_at set, or every section selesai) without a penilaian row: one row per
+-- active written question, with the question, its rubric and examples, and the candidate's text (empty when
+-- never sent). The grader's work list.
 create view ujian.v_belum_dinilai with (security_invoker = on) as
 select p.id as peserta_id,
        p.gelombang,
@@ -307,7 +367,7 @@ select p.id as peserta_id,
   join ujian.bagian b on b.jenis = 'tulis'
   join ujian.soal s on s.bagian = b.kode and s.aktif
   left join ujian.jawaban j on j.peserta_id = p.id and j.soal_id = s.id
- where p.selesai_at is not null
+ where ujian._tuntas(p.id, now())
    and not exists (select 1 from ujian.penilaian pn where pn.peserta_id = p.id);
 
 -- ---------------------------------------------------------------------------------------------------------
@@ -336,14 +396,15 @@ begin
     'ok', true,
     'gelombang', v_nama,
     'bagian', coalesce((
-      select jsonb_agg(jsonb_build_object('kode', x.kode, 'urut', x.urut, 'judul', x.judul, 'jenis', x.jenis,
-                                          'jumlah', x.jumlah, 'detik', x.detik) order by x.urut)
+      select jsonb_agg(jsonb_build_object('kode', x.kode, 'urut', x.urut, 'judul', x.judul, 'petunjuk', x.petunjuk,
+                                          'jenis', x.jenis, 'jumlah', x.jumlah, 'detik', x.detik) order by x.urut)
         from ujian._bagian_peserta(null, clock_timestamp()) x), '[]'::jsonb),
     'total_detik', coalesce((select sum(b.detik) from ujian.bagian b), 0));
 end;
 $$;
 
--- 2. Registration. Returns the secret token; never returns the token of an earlier registration.
+-- 2. Registration. Returns the secret token; never returns the token of an earlier registration, except to
+--    the same browser (same p_data.klien_id) repeating it.
 create function public.ujian_daftar(p_kode text, p_data jsonb)
 returns jsonb
 language plpgsql
@@ -362,6 +423,8 @@ declare
   v_tahun int;
   v_kota text;
   v_ua text;
+  v_klien_teks text;
+  v_klien uuid;
   v_token uuid;
   v_tahun_ini int := extract(year from (clock_timestamp() at time zone 'Asia/Jakarta'))::int;
   v_constraint text;
@@ -381,17 +444,12 @@ begin
     return jsonb_build_object('ok', false, 'kode', 'DATA_TIDAK_VALID', 'kolom', 'nama');
   end if;
 
-  -- Raw phone: digits and the usual separators only; normalised: digits, a leading 62 or 0 removed.
+  -- Raw phone: digits and the usual separators only; normalised with ujian._hp_norm, then 9-13 digits.
   v_hp := ujian._teks(v_d -> 'hp');
   if v_hp is null or char_length(v_hp) > 20 or v_hp !~ '^[0-9+() .-]+$' then
     return jsonb_build_object('ok', false, 'kode', 'DATA_TIDAK_VALID', 'kolom', 'hp');
   end if;
-  v_hp_norm := regexp_replace(v_hp, '[^0-9]', '', 'g');
-  if left(v_hp_norm, 2) = '62' then
-    v_hp_norm := substr(v_hp_norm, 3);
-  elsif left(v_hp_norm, 1) = '0' then
-    v_hp_norm := substr(v_hp_norm, 2);
-  end if;
+  v_hp_norm := ujian._hp_norm(v_hp);
   if char_length(v_hp_norm) not between 9 and 13 then
     return jsonb_build_object('ok', false, 'kode', 'DATA_TIDAK_VALID', 'kolom', 'hp');
   end if;
@@ -435,17 +493,36 @@ begin
     return jsonb_build_object('ok', false, 'kode', 'DATA_TIDAK_VALID', 'kolom', 'setuju');
   end if;
 
+  -- klien_id (revision 2) is optional: missing or null is no id; otherwise a uuid in its usual 8-4-4-4-12 form.
+  if coalesce(jsonb_typeof(v_d -> 'klien_id'), 'null') <> 'null' then
+    v_klien_teks := ujian._teks(v_d -> 'klien_id');
+    if v_klien_teks is null
+       or v_klien_teks !~ '^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$' then
+      return jsonb_build_object('ok', false, 'kode', 'DATA_TIDAK_VALID', 'kolom', 'klien_id');
+    end if;
+    v_klien := v_klien_teks::uuid;
+  end if;
+
   v_ua := left(ujian._teks(v_d -> 'user_agent'), 300);
 
   begin
     insert into ujian.peserta (gelombang, nama, hp, hp_norm, sekolah, jurusan, tahun_lulus, kota, setuju,
-                               user_agent, daftar_at)
+                               user_agent, daftar_at, klien_id)
     values (v_kode, v_nama, v_hp, v_hp_norm, v_sekolah, v_jurusan, v_tahun, v_kota, true,
-            v_ua, clock_timestamp())
+            v_ua, clock_timestamp(), v_klien)
     returning token into v_token;
   exception when unique_violation then
     get stacked diagnostics v_constraint = constraint_name;
     if v_constraint = 'peserta_gelombang_hp_unik' then
+      -- The same browser repeating its registration (its answer was lost): the first token, nothing changed.
+      -- A concurrent identical request lands here too once the first insert has committed (read committed:
+      -- this statement sees that row). Anyone else: refused, never the old token.
+      select p.token into v_token
+        from ujian.peserta p
+       where p.gelombang = v_kode and p.hp_norm = v_hp_norm and p.klien_id = v_klien;
+      if found then
+        return jsonb_build_object('ok', true, 'token', v_token);
+      end if;
       return jsonb_build_object('ok', false, 'kode', 'SUDAH_TERDAFTAR');
     end if;
     raise;
@@ -658,6 +735,31 @@ end;
 $$;
 
 -- ---------------------------------------------------------------------------------------------------------
+-- Owner tools (schema ujian: service_role and the SQL editor only, never the API)
+-- ---------------------------------------------------------------------------------------------------------
+
+-- Revision 2, recovery: removes the candidate of batch p_gelombang (case and spaces ignored) with phone p_hp
+-- (any spelling: normalised with ujian._hp_norm) and all their rows (sessions, answers and grading go by
+-- on delete cascade), so the person can register again. Returns the number of candidates removed (0 or 1).
+-- Security invoker: the caller needs delete on ujian.peserta (service_role has it; see the privileges).
+create function ujian.atur_ulang_peserta(p_gelombang text, p_hp text)
+returns int
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+declare
+  v_jumlah int;
+begin
+  delete from ujian.peserta p
+   where p.gelombang = upper(btrim(coalesce(p_gelombang, ''), E' \t\r\n'))
+     and p.hp_norm = ujian._hp_norm(p_hp);
+  get diagnostics v_jumlah = row_count;
+  return v_jumlah;
+end;
+$$;
+
+-- ---------------------------------------------------------------------------------------------------------
 -- Privileges (reset on every run)
 -- ---------------------------------------------------------------------------------------------------------
 
@@ -679,7 +781,22 @@ grant execute on function public.ujian_mulai_bagian(uuid, text) to anon, authent
 grant execute on function public.ujian_kirim_bagian(uuid, text, jsonb, int) to anon, authenticated;
 grant execute on function public.ujian_selesai(uuid) to anon, authenticated;
 
--- The grader (service role) reads everything and writes only the penilaian table.
+-- The grader (service role) reads everything and writes only the penilaian table; it may also remove a
+-- candidate through ujian.atur_ulang_peserta (security invoker, so it needs delete on peserta; the rows of
+-- the other tables go by on delete cascade). The views call the helpers with the caller's rights.
 grant usage on schema ujian to service_role;
 grant select on all tables in schema ujian to service_role;
 grant insert, update, delete on ujian.penilaian to service_role;
+grant delete on ujian.peserta to service_role;
+grant execute on function ujian._bagian_peserta(uuid, timestamptz) to service_role;
+grant execute on function ujian._tuntas(uuid, timestamptz) to service_role;
+grant execute on function ujian._hp_norm(text) to service_role;
+grant execute on function ujian.atur_ulang_peserta(text, text) to service_role;
+
+-- Revision 2: functions created later in public stay closed until granted on purpose. The per-schema revoke
+-- undoes Supabase's per-schema default grant to anon and authenticated. PostgreSQL also grants execute to
+-- PUBLIC by a global default that a per-schema revoke cannot undo, so that one is revoked globally (for
+-- functions created later by the role running this file, in any schema). Every function in this file is
+-- granted explicitly above.
+alter default privileges in schema public revoke execute on functions from public, anon, authenticated;
+alter default privileges revoke execute on functions from public;

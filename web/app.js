@@ -4,7 +4,7 @@
 // - The database decides everything (order, time, scoring); the client clock is for display only.
 // - The token and the answers in progress are kept in localStorage when it is available, so a refresh or a
 //   dropped connection loses nothing; without localStorage the app still works, only without resume.
-import { GalatApi, GalatJaringan, panggil, panggilUlang, sudahDiatur } from "./api.js";
+import { GalatApi, panggilUlang, sudahDiatur } from "./api.js";
 
 // ---------------------------------------------------------------------------------------------------------
 // Storage (optional)
@@ -45,8 +45,18 @@ function hapus(kunci) {
 }
 
 const K_TOKEN = "ujian.token";
+const K_KLIEN = "ujian.klien"; // this browser's id (klien_id), so a lost registration answer can be retried
+const K_KODE = "ujian.kode"; // the code of the last registration, for "Daftarkan peserta lain di HP ini"
 const kDraf = (token, bagian) => `ujian.draf.${token}.${bagian}`;
 const POLA_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const POLA_KODE = /^[A-Z0-9]{6,12}$/;
+
+// How often the remaining time is re-synced from the server while a section runs. Tests may shorten it by
+// setting window.__ujianSinkronMs before the app loads; it can never be made longer or switched off.
+const SINKRON_MS = (() => {
+  const v = Number(window.__ujianSinkronMs);
+  return Number.isFinite(v) && v >= 500 && v < 30000 ? v : 30000;
+})();
 
 // ---------------------------------------------------------------------------------------------------------
 // State and DOM helpers
@@ -54,6 +64,7 @@ const POLA_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 
 const s = {
   token: null,
+  klienId: null, // see klienId()
   nama: "",
   info: null, // ujian_info answer (after the code screen)
   daftarBagian: [], // ujian_status bagian list
@@ -116,6 +127,44 @@ function hapusKodeDariAlamat() {
     // ignore
   }
 }
+
+function aturKodeDiAlamat(kode) {
+  try {
+    const u = new URL(location.href);
+    u.searchParams.set("k", kode);
+    history.replaceState(history.state, "", u.pathname + u.search + u.hash);
+  } catch {
+    // ignore
+  }
+}
+
+function uuidBaru() {
+  if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  const h = [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
+/** This browser's id (kept in memory and, when possible, in localStorage); null when no random source works. */
+function klienId() {
+  if (!s.klienId) {
+    const ada = baca(K_KLIEN);
+    if (typeof ada === "string" && POLA_UUID.test(ada)) s.klienId = ada.toLowerCase();
+    else {
+      try {
+        s.klienId = uuidBaru();
+      } catch {
+        return null;
+      }
+      tulis(K_KLIEN, s.klienId);
+    }
+  }
+  return s.klienId;
+}
+
+const namaDepan = (nama) => String(nama ?? "").trim().split(/\s+/)[0] ?? "";
 
 function tombol(teks, onclick, kelas = "tombol", lain = {}) {
   return el("button", { type: "button", class: kelas, onclick, ...lain }, teks);
@@ -286,7 +335,7 @@ function layarKode(pesan = "", nilaiAwal = "") {
       onsubmit: (ev) => {
         ev.preventDefault();
         const kode = normalKode(masukan.value);
-        if (!/^[A-Z0-9]{6,12}$/.test(kode)) {
+        if (!POLA_KODE.test(kode)) {
           galat.textContent = "Kode ujian terdiri dari 6 sampai 12 huruf atau angka. Periksa lagi kode dari panitia.";
           masukan.setAttribute("aria-invalid", "true");
           masukan.focus();
@@ -331,11 +380,11 @@ const KOLOM = [
   { id: "kota", label: "Kota tempat tinggal", opsional: true, attrs: { maxlength: "60", autocapitalize: "words" } },
 ];
 
+/** The database's rule: digits only, leading zeros off, one leading 62 off, leading zeros off again. */
 function hpNormal(hp) {
-  let d = hp.replace(/[^0-9]/g, "");
+  let d = hp.replace(/[^0-9]/g, "").replace(/^0+/, "");
   if (d.startsWith("62")) d = d.slice(2);
-  else if (d.startsWith("0")) d = d.slice(1);
-  return d;
+  return d.replace(/^0+/, "");
 }
 
 /** The same rules as ujian_daftar, checked early for quick feedback. The database still decides. */
@@ -419,18 +468,15 @@ function layarData() {
         kirim.textContent = "Mendaftar…";
         let r;
         try {
-          // Not retried automatically: registration is not idempotent (a second call after a lost answer
-          // would be refused as SUDAH_TERDAFTAR).
-          r = await panggil("ujian_daftar", {
+          // Retried on network errors like every other call: with the same klien_id a repeat returns the
+          // first registration's token instead of SUDAH_TERDAFTAR.
+          const klien = klienId();
+          r = await panggilAman("ujian_daftar", {
             p_kode: s.info.kode,
-            p_data: { ...d, user_agent: navigator.userAgent.slice(0, 300) },
+            p_data: { ...d, user_agent: navigator.userAgent.slice(0, 300), ...(klien ? { klien_id: klien } : {}) },
           });
-        } catch (e) {
-          tampilkanPesan(
-            e instanceof GalatJaringan
-              ? "Koneksi terputus. Periksa internet Anda, lalu tekan Daftar lagi."
-              : "Terjadi gangguan. Coba lagi sebentar lagi.",
-          );
+        } catch {
+          tampilkanPesan("Terjadi gangguan. Coba lagi sebentar lagi.");
           kirim.disabled = false;
           kirim.textContent = "Daftar";
           return;
@@ -441,6 +487,7 @@ function layarData() {
           s.token = r.token;
           s.nama = d.nama;
           tulis(K_TOKEN, r.token);
+          tulis(K_KODE, s.info.kode);
           hapusKodeDariAlamat();
           layarAturan();
           return;
@@ -521,7 +568,8 @@ function layarAturan() {
 
 // Where the candidate stands: decided by the database on every load. --------------------------------------
 
-async function arahkan() {
+/** masuk: the page has just loaded; landing in a running section then counts as leaving the page once. */
+async function arahkan({ masuk = false } = {}) {
   layarMemuat();
   const st = await panggilAman("ujian_status", { p_token: s.token });
   if (!st.ok) {
@@ -540,7 +588,7 @@ async function arahkan() {
     return;
   }
   if (b.status === "berjalan") {
-    await bukaBagian(b.kode);
+    await bukaBagian(b.kode, { masuk });
     return;
   }
   layarPengantar(b);
@@ -583,7 +631,7 @@ function layarPengantar(b) {
         el("div", {}, el("dt", {}, "Jumlah soal"), el("dd", {}, String(b.jumlah))),
         el("div", {}, el("dt", {}, "Waktu"), el("dd", {}, formatMenit(b.detik))),
       ),
-      el("p", {}, PANDUAN_JENIS[b.jenis] ?? ""),
+      el("p", { class: "petunjuk-bagian" }, b.petunjuk || PANDUAN_JENIS[b.jenis] || ""),
       el("p", { class: "catatan" }, "Waktu mulai berjalan saat Anda menekan tombol di bawah."),
     ),
     el("p", { class: "redup" }, "Peserta: ", el("span", { class: "nama-peserta" }, s.nama)),
@@ -593,7 +641,7 @@ function layarPengantar(b) {
 
 // 4b. Questions -------------------------------------------------------------------------------------------
 
-async function bukaBagian(kode) {
+async function bukaBagian(kode, { masuk = false } = {}) {
   layarMemuat("Membuka soal…");
   const r = await panggilAman("ujian_mulai_bagian", { p_token: s.token, p_bagian: kode });
   if (!r.ok) {
@@ -612,14 +660,17 @@ async function bukaBagian(kode) {
     soal: r.soal,
     jawaban,
     posisi: Math.min(Math.max(0, Number(draf.posisi) || 0), Math.max(0, r.soal.length - 1)),
-    pindah: Math.max(0, Number(draf.pindah) || 0),
+    pindah: Math.max(0, Number(draf.pindah) || 0) + (masuk ? 1 : 0),
     sisaAwal: r.sisa_detik,
     t0: performance.now(),
+    w0: Date.now(),
     tampilTerakhir: null,
     diumumkan60: false,
     diumumkan10: false,
     mengirim: false,
     pengatur: null,
+    sinkron: null, // timer of the next periodic sync
+    menyinkron: false,
   };
   simpanDraf();
   hapusKodeDariAlamat();
@@ -649,6 +700,7 @@ function perbaruiBilah() {
   const bilah = $("bilah");
   bilah.hidden = false;
   $("bilah-judul").textContent = d.bagian.judul;
+  $("bilah-nama").textContent = namaDepan(s.nama);
   const n = d.soal.length;
   const sudah = jumlahTerjawab(d);
   $("bilah-posisi").textContent =
@@ -800,10 +852,10 @@ function isiPasangan(d) {
       const tBeda = el("button", { type: "button", class: "pilih", "aria-pressed": String(nilai === false) }, "Beda");
       const atur = (v) => {
         if (d.mengirim) return;
-        const lama = d.jawaban[soal.id]?.sama;
-        if (lama === v) delete d.jawaban[soal.id];
-        else d.jawaban[soal.id] = { sama: v };
-        const baru = d.jawaban[soal.id]?.sama;
+        // Tapping the chosen button again keeps it (a double tap must not clear the answer).
+        if (d.jawaban[soal.id]?.sama === v) return;
+        d.jawaban[soal.id] = { sama: v };
+        const baru = v;
         tSama.setAttribute("aria-pressed", String(baru === true));
         tBeda.setAttribute("aria-pressed", String(baru === false));
         baris.classList.toggle("terjawab", typeof baru === "boolean");
@@ -813,12 +865,15 @@ function isiPasangan(d) {
       };
       tSama.addEventListener("click", () => atur(true));
       tBeda.addEventListener("click", () => atur(false));
+      // Compact: a thin number column, the two values stacked in the monospace face, then the buttons.
       baris.append(
-        el("div", { class: "pasangan-kepala", id: `ps-${i}` }, `Nomor ${i + 1}`),
-        el("div", { class: "label-kecil" }, "Kiri"),
-        el("div", { class: "mono" }, String(soal.isi?.kiri ?? "")),
-        el("div", { class: "label-kecil" }, "Kanan"),
-        el("div", { class: "mono" }, String(soal.isi?.kanan ?? "")),
+        el("div", { class: "pasangan-no", id: `ps-${i}` }, el("span", { class: "sr" }, "Nomor "), String(i + 1)),
+        el(
+          "div",
+          { class: "pasangan-nilai" },
+          el("div", { class: "mono" }, el("span", { class: "sr" }, "Kiri: "), String(soal.isi?.kiri ?? "")),
+          el("div", { class: "mono" }, el("span", { class: "sr" }, "Kanan: "), String(soal.isi?.kanan ?? "")),
+        ),
         el("div", { class: "pasangan-tombol", role: "group", "aria-labelledby": `ps-${i}` }, tSama, tBeda),
       );
       return baris;
@@ -875,12 +930,14 @@ function areaKirim(d) {
   return wadah;
 }
 
-// Countdown: the server's sisa_detik at load, then a monotonic local timer. ------------------------------
+// Countdown: the server's sisa_detik at load and at every sync, then a local timer. The elapsed time is the
+// larger of the monotonic timer and the wall clock, so a phone that slept cannot show more time than is left.
 
 function sisaSekarang() {
   const d = s.sesi;
   if (!d) return 0;
-  return Math.max(0, d.sisaAwal - Math.floor((performance.now() - d.t0) / 1000));
+  const lewat = Math.max(performance.now() - d.t0, Date.now() - d.w0);
+  return Math.max(0, d.sisaAwal - Math.floor(lewat / 1000));
 }
 
 function perbaruiWaktu() {
@@ -913,34 +970,55 @@ function mulaiPengatur() {
   if (!d) return;
   clearInterval(d.pengatur);
   d.pengatur = setInterval(perbaruiWaktu, 250);
+  jadwalkanSinkron(d);
   perbaruiWaktu();
 }
 
 function hentikanPengatur() {
-  if (s.sesi) clearInterval(s.sesi.pengatur);
+  if (s.sesi) {
+    clearInterval(s.sesi.pengatur);
+    clearTimeout(s.sesi.sinkron);
+  }
 }
 
-/** After the page was hidden (phones may pause timers), take the remaining time from the server again. */
+function jadwalkanSinkron(d) {
+  clearTimeout(d.sinkron);
+  d.sinkron = setTimeout(sinkronWaktu, SINKRON_MS);
+}
+
+/**
+ * Takes the remaining time from the server again: when the page is visible again (phones may pause timers)
+ * and every SINKRON_MS while the section runs. A network failure is retried with backoff until it succeeds
+ * or the section is no longer running; meanwhile the local timer keeps counting.
+ */
 async function sinkronWaktu() {
   const d = s.sesi;
-  if (!d || d.mengirim) return;
-  let r;
+  if (!d || d.mengirim || d.menyinkron) return;
+  d.menyinkron = true;
+  clearTimeout(d.sinkron);
+  const masihPerlu = () => s.sesi === d && !d.mengirim;
+  let r = null;
   try {
-    r = await panggil("ujian_mulai_bagian", { p_token: s.token, p_bagian: d.kode });
+    r = await panggilUlang("ujian_mulai_bagian", { p_token: s.token, p_bagian: d.kode }, { masihPerlu });
   } catch {
-    return; // keep the local timer
+    r = null; // a definite API error: keep the local timer until the next sync
+  } finally {
+    d.menyinkron = false;
   }
-  if (s.sesi !== d || d.mengirim) return;
-  if (r.ok) {
+  if (!masihPerlu()) return;
+  if (r?.ok) {
     d.sisaAwal = r.sisa_detik;
     d.t0 = performance.now();
+    d.w0 = Date.now();
     perbaruiWaktu();
-  } else if (r.kode === "BAGIAN_SALAH" || r.kode === "SUDAH_SELESAI") {
+  } else if (r && (r.kode === "BAGIAN_SALAH" || r.kode === "SUDAH_SELESAI")) {
     hentikanPengatur();
     hapus(kDraf(s.token, d.kode));
     s.sesi = null;
     layarWaktuLewat();
+    return;
   }
+  if (masihPerlu()) jadwalkanSinkron(d);
 }
 
 // Sending -------------------------------------------------------------------------------------------------
@@ -1026,11 +1104,34 @@ function layarSelesai() {
     el(
       "section",
       { class: "kartu" },
-      el("p", { class: "tebal" }, "Ujian Anda sudah selesai dan jawaban sudah tersimpan."),
-      el("p", {}, "Hasil seleksi akan dihubungi melalui WhatsApp."),
+      el(
+        "p",
+        { class: "tebal" },
+        "Jawaban Anda sudah kami terima. Panitia akan menghubungi Anda melalui WhatsApp untuk menyampaikan hasil seleksi.",
+      ),
       el("p", { class: "redup" }, "Anda boleh menutup halaman ini."),
     ),
+    tombol("Daftarkan peserta lain di HP ini", pesertaLain, "tombol kedua"),
   );
+}
+
+/**
+ * Only offered on the finished screen (the server said this test is finished): forgets the token and goes
+ * back to the code screen with the code of the link (or of the last registration) in the address.
+ */
+function pesertaLain() {
+  const dariTautan = kodeTautan;
+  const kode = POLA_KODE.test(dariTautan) ? dariTautan : normalKode(baca(K_KODE) ?? s.info?.kode);
+  hapus(K_TOKEN);
+  s.token = null;
+  s.sesi = null;
+  s.nama = "";
+  s.info = null;
+  s.daftarBagian = [];
+  if (POLA_KODE.test(kode)) {
+    aturKodeDiAlamat(kode);
+    layarKode("", kode);
+  } else layarKode();
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -1038,13 +1139,21 @@ function layarSelesai() {
 // ---------------------------------------------------------------------------------------------------------
 
 // Tab switches while a section runs are counted (sent as p_pindah_tab); on return the clock is re-synced.
-// A page being left or reloaded also turns hidden, after pagehide: that is not counted.
+// A page being left or reloaded also turns hidden, after pagehide: that is not counted there; instead,
+// loading into a running section counts once (arahkan with masuk), and so does a return from the
+// back/forward cache.
 let meninggalkan = false;
 window.addEventListener("pagehide", () => {
   meninggalkan = true;
 });
-window.addEventListener("pageshow", () => {
+window.addEventListener("pageshow", (ev) => {
   meninggalkan = false;
+  const d = s.sesi;
+  if (ev.persisted && d && !d.mengirim) {
+    d.pindah += 1;
+    simpanDraf();
+    sinkronWaktu();
+  }
 });
 document.addEventListener("visibilitychange", () => {
   const d = s.sesi;
@@ -1083,6 +1192,9 @@ function daftarkanSw() {
   }
 }
 
+// The code in the link this page was opened with (the address loses it once a candidate is registered).
+const kodeTautan = normalKode(new URLSearchParams(location.search).get("k"));
+
 async function mulaiAplikasi() {
   daftarkanSw();
   if (!sudahDiatur()) {
@@ -1092,12 +1204,12 @@ async function mulaiAplikasi() {
   const token = baca(K_TOKEN);
   if (typeof token === "string" && POLA_UUID.test(token)) {
     s.token = token;
-    await jalankan(arahkan);
+    await jalankan(() => arahkan({ masuk: true }));
     return;
   }
   if (token != null) hapus(K_TOKEN);
-  const k = normalKode(new URLSearchParams(location.search).get("k"));
-  if (/^[A-Z0-9]{6,12}$/.test(k)) await jalankan(() => cekKode(k));
+  const k = kodeTautan;
+  if (POLA_KODE.test(k)) await jalankan(() => cekKode(k));
   else layarKode("", k);
 }
 
