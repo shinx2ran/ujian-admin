@@ -1,0 +1,51 @@
+// Service worker: keeps the app shell available (cache-first), never touches API calls.
+// Raise VERSI whenever any shell file changes (including config.js), so phones load the new files.
+const VERSI = "ujian-v4";
+const SHELL = [
+  "./",
+  "./index.html",
+  "./app.js",
+  "./api.js",
+  "./gaya.css",
+  "./config.js",
+  "./manifest.webmanifest",
+  "./ikon.svg",
+  "./ikon-192.png",
+  "./ikon-512.png",
+];
+const JALUR_SHELL = new Set(SHELL.map((p) => new URL(p, self.location.href).pathname));
+const INDEX = new URL("./index.html", self.location.href).href;
+
+self.addEventListener("install", (ev) => {
+  ev.waitUntil(
+    caches
+      .open(VERSI)
+      .then((c) => c.addAll(SHELL.map((p) => new Request(p, { cache: "reload" }))))
+      .then(() => self.skipWaiting()),
+  );
+});
+
+self.addEventListener("activate", (ev) => {
+  ev.waitUntil(
+    caches
+      .keys()
+      .then((nama) => Promise.all(nama.filter((n) => n.startsWith("ujian-") && n !== VERSI).map((n) => caches.delete(n))))
+      .then(() => self.clients.claim()),
+  );
+});
+
+self.addEventListener("fetch", (ev) => {
+  const req = ev.request;
+  if (req.method !== "GET") return; // API calls are POST: network only
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return; // Supabase and anything else: network only
+  if (url.pathname.includes("/rest/")) return; // network only
+  if (req.mode === "navigate") {
+    // The app is one page; ?k=KODE and other queries all get the cached index.html.
+    ev.respondWith(caches.match(INDEX).then((r) => r || fetch(req)));
+    return;
+  }
+  if (JALUR_SHELL.has(url.pathname)) {
+    ev.respondWith(caches.match(req, { ignoreSearch: true }).then((r) => r || fetch(req)));
+  }
+});
