@@ -265,3 +265,13 @@ the phone behaves without a connection.
    section when its sync is refused and, while its send waits, replaces the copy of the section running in
    the first tab. An offline reload of the first tab then waits for a connection instead of reopening its
    section; no answer is lost and it clears when the connection is back. Accepted.
+8. **The waiting time of the failed section call is taken off (point 6).** The status answer's `sisa_detik`
+   counts from the moment that answer arrived (monotonic clock), so a section call that times out slowly
+   does not add its waiting time to the countdown.
+9. **Accepted limits of the phone clock (unchanged rules, written down after the second re-check).**
+   (a) Revision 3 stands: when the wall clock says the time is over and three re-syncs in a row cannot reach
+   the server, the section is frozen and sent. Offline this cannot tell a phone that slept (time really
+   passed; the common case) from a clock changed by hand while offline (rare); the first is the one served.
+   (b) A copy's deadline is kept in the phone's clock as it was at the last server answer. A clock corrected
+   afterwards, followed by a fully offline reload, can show more time than the server gives (never more than
+   the section's full time); the server records the lateness of such a send (`telat_detik`).

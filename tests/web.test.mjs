@@ -1470,6 +1470,27 @@ describe("revision 5", () => {
     await ctx.close();
   });
 
+  test("point 3: a section call that fails slowly does not add its waiting time to the countdown", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await daftar(page);
+    await tekan(page, "Mulai ujian");
+    await mulaiBagian(page, "Logika berhitung");
+    await pilih(page, "5");
+    // The section call hangs for 8 s and then drops (a slow timeout on a weak signal); ujian_status answers.
+    const lambat = async (route) => {
+      await new Promise((r) => setTimeout(r, 8000));
+      await route.abort();
+    };
+    await page.route("**/rest/v1/rpc/ujian_mulai_bagian", lambat);
+    await page.reload();
+    await page.locator(".soal-area").waitFor({ timeout: 20000 });
+    const sisa = await detikTampil(page);
+    // 360 s section, opened a moment before the reload, plus 8 s of waiting: the server has at most 352 s.
+    assert.ok(sisa > 330 && sisa <= 352, `the 8 s of waiting must be taken off: shown ${sisa}`);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
   test("point 4: a start whose answer was lost says only that the section opens when connected, and opens by itself", async () => {
     const { ctx, page, galat } = await halamanBaru();
     await daftar(page);

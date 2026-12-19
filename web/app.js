@@ -675,6 +675,7 @@ async function arahkan({ masuk = false, aturan = false } = {}) {
   } else {
     st = await panggilAman("ujian_status", { p_token: s.token });
   }
+  const saatStatus = performance.now(); // st's sisa_detik counts from here
   if (!st.ok) {
     lupakanPeserta(pesanKode(st.kode));
     return;
@@ -693,7 +694,7 @@ async function arahkan({ masuk = false, aturan = false } = {}) {
     return;
   }
   if (b.status === "berjalan") {
-    await bukaBagian(b.kode, { masuk, sisaServer: b.sisa_detik });
+    await bukaBagian(b.kode, { masuk, sisaServer: b.sisa_detik, saatSisa: saatStatus });
     return;
   }
   if (aturan && st.bagian.every((x) => x.status === "belum")) {
@@ -760,7 +761,7 @@ function layarPengantar(b) {
  * Revision 5: with the phone's copy of this section, a copy whose send has started is only sent (point 1),
  * and a network error on the first try opens the section from the copy at once (point 3).
  */
-async function bukaBagian(kode, { masuk = false, baru = false, sisaServer = null } = {}) {
+async function bukaBagian(kode, { masuk = false, baru = false, sisaServer = null, saatSisa = null } = {}) {
   layarMemuat("Membuka soal…");
   const salinan = bacaSalinan(s.token);
   const dariSalinan = salinan?.kode === kode ? salinan : null;
@@ -774,7 +775,7 @@ async function bukaBagian(kode, { masuk = false, baru = false, sisaServer = null
       r = await panggil("ujian_mulai_bagian", { p_token: s.token, p_bagian: kode });
     } catch (e) {
       if (!(e instanceof GalatJaringan)) throw e;
-      await bukaDariSalinan(dariSalinan, { masuk, sisaServer });
+      await bukaDariSalinan(dariSalinan, { masuk, sisaServer, saatSisa });
       return;
     }
   } else {
@@ -811,8 +812,10 @@ async function bukaBagian(kode, { masuk = false, baru = false, sisaServer = null
  * sisaServer: the remaining seconds ujian_status has just given for this section (the section call itself
  * failed). The countdown then starts from that answer, never from the phone's clock: a wrong phone clock
  * alone must neither send a section the server still runs nor show time the server does not give.
+ * saatSisa: performance.now() when that answer arrived; the time the failing section call took since then
+ * (up to its timeout) is taken off.
  */
-async function bukaDariSalinan(salinan, { masuk = false, sisaServer = null } = {}) {
+async function bukaDariSalinan(salinan, { masuk = false, sisaServer = null, saatSisa = null } = {}) {
   if (typeof salinan.nama === "string") s.nama = salinan.nama;
   if (salinan.dikirim === true) {
     s.sesi = sesiBaru(salinan.kode, salinan.bagian, salinan.soal, 0, salinan.tenggat);
@@ -825,7 +828,9 @@ async function bukaDariSalinan(salinan, { masuk = false, sisaServer = null } = {
   const dariServer = Number.isFinite(sisaServer) && sisaServer >= 0;
   const sisa = Math.min(
     salinan.bagian.detik,
-    dariServer ? Math.floor(sisaServer) : Math.max(0, Math.ceil((salinan.tenggat - Date.now()) / 1000)),
+    dariServer
+      ? Math.max(0, Math.floor(sisaServer - (Number.isFinite(saatSisa) ? Math.max(0, performance.now() - saatSisa) / 1000 : 0)))
+      : Math.max(0, Math.ceil((salinan.tenggat - Date.now()) / 1000)),
   );
   const tenggat = dariServer ? Date.now() + sisa * 1000 : salinan.tenggat;
   pasangSesi(salinan.kode, salinan.bagian, salinan.soal, sisa, tenggat, { masuk });
