@@ -66,12 +66,28 @@ export async function panggil(fn, args) {
   }
 }
 
-const tidur = (ms) => new Promise((r) => setTimeout(r, ms));
+/**
+ * Waits ms, or less when the browser reports that the connection is back (the `online` event, Revision 4).
+ * Resolves to true when the `online` event ended the pause.
+ */
+function tidur(ms) {
+  return new Promise((r) => {
+    const selesai = (tersambung) => {
+      clearTimeout(t);
+      globalThis.removeEventListener?.("online", saatOnline);
+      r(tersambung);
+    };
+    const saatOnline = () => selesai(true);
+    const t = setTimeout(() => selesai(false), ms);
+    globalThis.addEventListener?.("online", saatOnline);
+  });
+}
 
 /**
  * Repeats an idempotent call on network errors with a growing pause (1 s, 2 s, 4 s, ... up to 10 s), without
- * a limit: the server decides when it is too late. saatMenunggu() runs before each pause. When masihPerlu()
- * is given and returns false (checked before and after each pause), the call is given up and null returned.
+ * a limit: the server decides when it is too late. The browser's `online` event ends a pause at once and
+ * starts the pauses again from 1 s. saatMenunggu() runs before each pause. When masihPerlu() is given and
+ * returns false (checked before and after each pause), the call is given up and null returned.
  */
 export async function panggilUlang(fn, args, { saatMenunggu, masihPerlu } = {}) {
   let jeda = JEDA_AWAL_MS;
@@ -82,9 +98,9 @@ export async function panggilUlang(fn, args, { saatMenunggu, masihPerlu } = {}) 
       if (!(e instanceof GalatJaringan)) throw e;
       if (masihPerlu && !masihPerlu()) return null;
       saatMenunggu?.();
-      await tidur(jeda);
+      const tersambung = await tidur(jeda);
       if (masihPerlu && !masihPerlu()) return null;
-      jeda = Math.min(jeda * 2, JEDA_MAKS_MS);
+      jeda = tersambung ? JEDA_AWAL_MS : Math.min(jeda * 2, JEDA_MAKS_MS);
     }
   }
 }
