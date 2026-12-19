@@ -1080,6 +1080,42 @@ describe("revision 2: ujian.atur_ulang_peserta (owner recovery)", () => {
     assert.equal(await jumlahPeserta(), n);
   });
 
+  test("revision 3: also removes a row stored under an older phone rule (raw hp matches), returns the count", async () => {
+    // A current registration and a stale row of the same batch for the same phone: the stale row keeps the
+    // hp_norm of an older rule ('0628126600018'), written directly as the table owner.
+    const token = await daftar({ hp: "0812 6600 018" });
+    const lama = await pool.query(
+      `insert into ujian.peserta (gelombang, nama, hp, hp_norm, sekolah, tahun_lulus, setuju)
+       values ('UJICOBA', 'Peserta Lama', '0062 8126600018', '0628126600018', 'SMK Contoh', 2024, true) returning id`);
+    const idLama = lama.rows[0].id;
+    const idBaru = await idPeserta(token);
+    try {
+      assert.equal(await aturUlang("UJICOBA", "0062 8126600018"), 2);
+      const sisa = await pool.query("select count(*)::int as n from ujian.peserta where id = any($1::uuid[])", [[idLama, idBaru]]);
+      assert.equal(sisa.rows[0].n, 0);
+      assert.deepEqual(await status(token), ditolak("TOKEN_SALAH"));
+    } finally {
+      await pool.query("delete from ujian.peserta where id = any($1::uuid[])", [[idLama, idBaru]]);
+    }
+  });
+
+  test("a phone that normalises to nothing removes nobody, even with an odd raw hp stored", async () => {
+    const lama = await pool.query(
+      `insert into ujian.peserta (gelombang, nama, hp, hp_norm, sekolah, tahun_lulus, setuju)
+       values ('UJICOBA', 'Peserta Aneh Satu', '-', 'zz-aneh-1', 'SMK Contoh', 2024, true),
+              ('UJICOBA', 'Peserta Aneh Dua', '0062', 'zz-aneh-2', 'SMK Contoh', 2024, true) returning id`);
+    const ids = lama.rows.map((r) => r.id);
+    try {
+      for (const hp of [null, "", "abc", "0", "62", "+62", "  "]) {
+        assert.equal(await aturUlang("UJICOBA", hp), 0, JSON.stringify(hp));
+        const n = await pool.query("select count(*)::int as n from ujian.peserta where id = any($1::uuid[])", [ids]);
+        assert.equal(n.rows[0].n, 2, `both rows are still there after ${JSON.stringify(hp)}`);
+      }
+    } finally {
+      await pool.query("delete from ujian.peserta where id = any($1::uuid[])", [ids]);
+    }
+  });
+
   test("lives in schema ujian, security invoker, executable by service_role only; anon cannot reach it", async () => {
     const f = await pool.query(
       `select p.prosecdef, p.proconfig, p.prorettype::regtype::text as hasil,

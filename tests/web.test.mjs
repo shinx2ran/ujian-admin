@@ -317,8 +317,19 @@ describe("aplikasi peserta", () => {
       /Boleh menghitung di kertas coretan\./,
       "the intro card shows the section's own instructions before the clock starts",
     );
+    // Revision 3 point 3: a pg intro card shows the section's petunjuk and, as its own line, the back rule.
+    assert.equal(
+      (await page.locator(".petunjuk-bagian").first().textContent()).trim(),
+      "Hitung dengan teliti, lalu pilih satu jawaban yang paling tepat. Boleh menghitung di kertas coretan.",
+    );
+    assert.equal(
+      await page.locator(".kartu p").filter({ hasText: /^Di dalam bagian ini Anda boleh kembali ke soal sebelumnya\.$/ }).count(),
+      1,
+    );
     await cekLebar(page, "pengantar");
     await mulaiBagian(page, "Logika berhitung");
+    assert.equal(await page.locator("details.petunjuk").count(), 1);
+    assert.equal(await page.locator("details.petunjuk").evaluate((e) => e.open), false, "petunjuk starts closed (pg)");
     assert.equal(await page.locator("#bilah").isVisible(), true);
     assert.equal(await page.locator("#bilah-posisi").textContent(), "Soal 1 dari 2");
     assert.ok((await detikTampil(page)) > 350);
@@ -347,7 +358,9 @@ describe("aplikasi peserta", () => {
     // teliti (pasangan)
     await judul(page, "Ketelitian").waitFor();
     assert.match(await page.locator("main").textContent(), /Tekan Sama jika keduanya persis sama/);
+    assert.doesNotMatch(await page.locator("main").textContent(), /boleh kembali ke soal sebelumnya/, "only pg sections say so");
     await mulaiBagian(page, "Ketelitian");
+    assert.equal(await page.locator("details.petunjuk").evaluate((e) => e.open), false, "petunjuk starts closed (pasangan)");
     assert.equal(await page.locator(".pasangan").count(), 2);
     assert.equal(await page.locator("#bilah-posisi").textContent(), "Terjawab 0 dari 2");
     const baris = page.locator(".pasangan");
@@ -728,10 +741,172 @@ describe("aplikasi peserta", () => {
       [[hp1.slice(1), hp2.slice(1)]],
     );
     assert.deepEqual(r.rows.map((x) => x.token), [token1, token2]);
-    assert.ok(r.rows[0].klien && r.rows[0].klien === r.rows[1].klien, "one browser id for both registrations");
+    // Revision 3 point 2: the button also forgets the browser id, so the next person gets a fresh one.
+    assert.ok(r.rows[0].klien && r.rows[1].klien && r.rows[0].klien !== r.rows[1].klien, `a fresh browser id: ${r.rows.map((x) => x.klien)}`);
     await tekan(page, "Mulai ujian");
     await mulaiBagian(page, "Logika berhitung");
     assert.equal(await page.locator("#bilah-nama").textContent(), "Sari");
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("after the button, the earlier candidate's phone is refused (SUDAH_TERDAFTAR), not logged back in", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    const LAIN = "Daftarkan peserta lain di HP ini";
+    const hp = await daftar(page, { nama: "Budi Contoh Uji" });
+    const token1 = await tokenDari(page);
+    await selesaikanLewatApi(token1);
+    await page.reload();
+    await judul(page, "Terima kasih").waitFor();
+    await tekan(page, LAIN);
+    assert.equal(await page.evaluate(() => localStorage.getItem("ujian.klien")), null, "the browser id is forgotten");
+    await tekan(page, "Lanjut");
+    await judul(page, "Data diri").waitFor();
+    await isiData(page, { nama: "Budi Contoh Uji", hp });
+    await tekan(page, "Daftar");
+    await page.locator(".kotak-galat").filter({ hasText: PESAN_SUDAH_TERDAFTAR }).waitFor();
+    assert.equal(await judul(page, "Data diri").isVisible(), true);
+    assert.equal(await tokenDari(page), null);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("a stale finished screen cannot wipe the next candidate's registration (the button reloads instead)", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    const LAIN = "Daftarkan peserta lain di HP ini";
+    await daftar(page, { nama: "Budi Contoh Uji" });
+    const tokenA = await tokenDari(page);
+    await selesaikanLewatApi(tokenA);
+    await page.reload();
+    await judul(page, "Terima kasih").waitFor();
+
+    // A second tab on the same phone shows the same finished screen; person B registers there.
+    const dua = await ctx.newPage();
+    await dua.goto(`${dasar}/?k=UJICOBA`);
+    await judul(dua, "Terima kasih").waitFor();
+    await tekan(dua, LAIN);
+    await tekan(dua, "Lanjut");
+    await judul(dua, "Data diri").waitFor();
+    await isiData(dua, { nama: "Sari Contoh Uji" });
+    await tekan(dua, "Daftar");
+    await judul(dua, "Sebelum mulai").waitFor();
+    const tokenB = await tokenDari(dua);
+    const klienB = await dua.evaluate(() => localStorage.getItem("ujian.klien"));
+    assert.ok(tokenB && tokenB !== tokenA && klienB);
+
+    // Someone presses the button in the stale first tab: nothing is deleted, the tab reloads and shows B's state
+    // (a reload goes to the section intro, not to the rules screen that follows a registration).
+    await tekan(page, LAIN);
+    await judul(page, "Logika berhitung").waitFor(); // B's current state: the intro of the first section
+    assert.equal(await tokenDari(page), tokenB);
+    assert.equal(await page.evaluate(() => localStorage.getItem("ujian.klien")), klienB);
+    assert.equal(await judul(page, "Data diri").count(), 0);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("a registration that returns the token of a finished test lands on the finished screen", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    const hp = await daftar(page);
+    const token = await tokenDari(page);
+    await selesaikanLewatApi(token);
+    // The browser keeps its id but loses the token (e.g. the token key was cleared); the same person
+    // registers again and the database returns the first token.
+    await page.evaluate(() => localStorage.removeItem("ujian.token"));
+    await page.goto(`${dasar}/?k=UJICOBA`);
+    await judul(page, "Data diri").waitFor();
+    await isiData(page, { hp });
+    await tekan(page, "Daftar");
+    await judul(page, "Terima kasih").waitFor();
+    assert.equal(await tokenDari(page), token);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("a forward jump of the phone's wall clock alone never sends the running section; it re-syncs once", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await daftar(page);
+    await tekan(page, "Mulai ujian");
+    await mulaiBagian(page, "Logika berhitung");
+    const token = await tokenDari(page);
+    let sinkron = 0;
+    page.on("request", (q) => {
+      if (q.url().endsWith("/rpc/ujian_mulai_bagian")) sinkron += 1;
+    });
+    await page.evaluate(() => {
+      const asli = Date.now;
+      Date.now = () => asli() + 600000;
+    });
+    await new Promise((r) => setTimeout(r, 2500));
+    const sb = await sesiDb(token, "numerik");
+    assert.equal(sb.kirim_at, null, "the section is still running");
+    assert.equal(await page.locator(".soal-area").isVisible(), true);
+    assert.ok((await detikTampil(page)) > 300, "the countdown is re-based on the server's answer");
+    assert.equal(sinkron, 1, "one re-sync, not one per tick");
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("after a wall-clock jump the 60 s warning is still announced when the server's time gets there", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await daftar(page);
+    await tekan(page, "Mulai ujian");
+    await mulaiBagian(page, "Logika berhitung");
+    const token = await tokenDari(page);
+    let sinkron = 0;
+    page.on("request", (q) => {
+      if (q.url().endsWith("/rpc/ujian_mulai_bagian")) sinkron += 1;
+    });
+    await page.evaluate(() => {
+      const asli = Date.now;
+      Date.now = () => asli() + 600000;
+    });
+    // The page saw the jump (it asked the server) and has re-based its timers on the answer.
+    await tungguSampai(() => sinkron >= 1, "re-sync after the jump");
+    await new Promise((r) => setTimeout(r, 800));
+    assert.ok((await detikTampil(page)) > 300, "the countdown is re-based on the server's answer");
+    assert.doesNotMatch(await page.locator("#waktu-umum").textContent(), /Sisa waktu/);
+    await hook("geser-waktu", { token, bagian: "numerik", detik: 296 }); // about 64 s left on the server
+    await sembunyikanTab(page); // the page is visible again: syncs with the server
+    await tungguSampai(async () => (await detikTampil(page)) < 70, "re-synced to the server's time");
+    await tungguSampai(async () => /Sisa waktu/.test(await page.locator("#waktu-umum").textContent()), "announcement", 15000);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("a wall-clock jump when the server's time really is over sends the section", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await daftar(page);
+    await tekan(page, "Mulai ujian");
+    await mulaiBagian(page, "Logika berhitung");
+    await pilih(page, "5");
+    const token = await tokenDari(page);
+    await hook("geser-waktu", { token, bagian: "numerik", detik: 365 }); // over, within the grace
+    await page.evaluate(() => {
+      const asli = Date.now;
+      Date.now = () => asli() + 600000;
+    });
+    await judul(page, "Penalaran").waitFor({ timeout: 15000 });
+    const sb = await sesiDb(token, "numerik");
+    assert.ok(sb.kirim_at);
+    assert.deepEqual((await jawabanDb(token)).cn1.jawaban, { pilih: 1 });
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("a wall-clock jump with no network for every re-sync try sends the section (the server decides)", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await daftar(page);
+    await tekan(page, "Mulai ujian");
+    await mulaiBagian(page, "Logika berhitung");
+    const token = await tokenDari(page);
+    await hook("putus", { kali: 3 });
+    await page.evaluate(() => {
+      const asli = Date.now;
+      Date.now = () => asli() + 600000;
+    });
+    await judul(page, "Penalaran").waitFor({ timeout: 20000 });
+    assert.ok((await sesiDb(token, "numerik")).kirim_at);
     assert.deepEqual(galat, []);
     await ctx.close();
   });
@@ -752,8 +927,12 @@ describe("aplikasi peserta", () => {
         new Promise((r) =>
           requestAnimationFrame(() => {
             const baris = [...document.querySelectorAll(".pasangan")].map((e) => e.getBoundingClientRect());
+            const bawahBilah = document.getElementById("bilah").getBoundingClientRect().bottom;
             r({
               layar: window.innerHeight,
+              terbuka: document.querySelector("details.petunjuk")?.open,
+              utuh: baris.filter((b) => b.top >= bawahBilah && b.bottom <= window.innerHeight).length,
+              bawah: baris.map((b) => Math.round(b.bottom)),
               bilah: document.getElementById("bilah").getBoundingClientRect().height,
               jarak: baris[1].top - baris[0].top,
               tombol: [...document.querySelectorAll(".pasangan .pilih, .petunjuk summary, .kirim-area button")].map(
@@ -766,6 +945,8 @@ describe("aplikasi peserta", () => {
     );
     const muat = (m.layar - m.bilah) / m.jarak;
     assert.ok(muat >= 2.5, `rows below the bar: ${muat.toFixed(2)} (bar ${m.bilah}px, row pitch ${m.jarak}px)`);
+    assert.equal(m.terbuka, false, "the petunjuk box starts closed");
+    assert.ok(m.utuh >= 2, `full rows on the first screen: ${m.utuh} (row bottoms ${m.bawah}, screen ${m.layar}px)`);
     assert.ok(m.tombol.length >= 5 && m.tombol.every((h) => h >= 44), `tap targets: ${m.tombol}`);
     assert.ok(m.lebar[0] <= m.lebar[1], `horizontal scroll at 320 px (${m.lebar})`);
     assert.equal(await page.locator(".pasangan .label-kecil").count(), 0, "no separate label lines");

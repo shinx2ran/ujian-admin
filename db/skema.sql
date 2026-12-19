@@ -740,7 +740,10 @@ $$;
 
 -- Revision 2, recovery: removes the candidate of batch p_gelombang (case and spaces ignored) with phone p_hp
 -- (any spelling: normalised with ujian._hp_norm) and all their rows (sessions, answers and grading go by
--- on delete cascade), so the person can register again. Returns the number of candidates removed (0 or 1).
+-- on delete cascade), so the person can register again. Revision 3: a row is matched by its stored hp_norm
+-- OR by its raw hp normalised with today's rule, so a row left under an older rule (see the update above)
+-- goes too. A p_hp that normalises to nothing removes nobody. Returns the number of candidates removed
+-- (0, 1 or more).
 -- Security invoker: the caller needs delete on ujian.peserta (service_role has it; see the privileges).
 create function ujian.atur_ulang_peserta(p_gelombang text, p_hp text)
 returns int
@@ -751,9 +754,13 @@ as $$
 declare
   v_jumlah int;
 begin
+  -- A phone that normalises to nothing matches nobody (a row with an odd raw hp would otherwise match it).
+  if coalesce(ujian._hp_norm(p_hp), '') = '' then
+    return 0;
+  end if;
   delete from ujian.peserta p
    where p.gelombang = upper(btrim(coalesce(p_gelombang, ''), E' \t\r\n'))
-     and p.hp_norm = ujian._hp_norm(p_hp);
+     and (p.hp_norm = ujian._hp_norm(p_hp) or ujian._hp_norm(p.hp) = ujian._hp_norm(p_hp));
   get diagnostics v_jumlah = row_count;
   return v_jumlah;
 end;

@@ -91,9 +91,12 @@ its token back. Otherwise, after checking who it is, remove the registration in 
 service role key):
 
 ```sql
-select ujian.atur_ulang_peserta('KODE', '0812 3456 7890');  -- returns 1 when a candidate was removed, else 0
+select ujian.atur_ulang_peserta('KODE', '0812 3456 7890');  -- returns the number of candidates removed
 ```
 
-The phone may be written in any form (`0812…`, `+62 812…`, `+62 (0)812…`). This deletes the candidate with all
-their answers, sections and grading, so they start from zero with a new registration. It cannot be undone.
+The phone may be written in any form (`0812…`, `+62 812…`, `+62 (0)812…`). It matches every registration of
+that batch whose stored number, or whose number as typed brought up to the current phone rule, is the same,
+so a row left under an older rule goes too; it usually returns 1, 0 when nobody matched, and can return more.
+This deletes the candidates with all their answers, sections and grading, so they start from zero with a new
+registration. It cannot be undone.
 The function is not reachable from the browser.

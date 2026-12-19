@@ -4,7 +4,7 @@
 // - The database decides everything (order, time, scoring); the client clock is for display only.
 // - The token and the answers in progress are kept in localStorage when it is available, so a refresh or a
 //   dropped connection loses nothing; without localStorage the app still works, only without resume.
-import { GalatApi, panggilUlang, sudahDiatur } from "./api.js";
+import { GalatApi, GalatJaringan, panggil, panggilUlang, sudahDiatur } from "./api.js";
 
 // ---------------------------------------------------------------------------------------------------------
 // Storage (optional)
@@ -489,7 +489,8 @@ function layarData() {
           tulis(K_TOKEN, r.token);
           tulis(K_KODE, s.info.kode);
           hapusKodeDariAlamat();
-          layarAturan();
+          // Routed by ujian_status: a returned token of a test already under way or finished resumes there.
+          jalankan(() => arahkan({ aturan: true }));
           return;
         }
         if (r.kode === "DATA_TIDAK_VALID") {
@@ -568,8 +569,11 @@ function layarAturan() {
 
 // Where the candidate stands: decided by the database on every load. --------------------------------------
 
-/** masuk: the page has just loaded; landing in a running section then counts as leaving the page once. */
-async function arahkan({ masuk = false } = {}) {
+/**
+ * masuk: the page has just loaded; landing in a running section then counts as leaving the page once.
+ * aturan: just registered; when no section has been started yet, the rules screen comes first.
+ */
+async function arahkan({ masuk = false, aturan = false } = {}) {
   layarMemuat();
   const st = await panggilAman("ujian_status", { p_token: s.token });
   if (!st.ok) {
@@ -591,6 +595,10 @@ async function arahkan({ masuk = false } = {}) {
     await bukaBagian(b.kode, { masuk });
     return;
   }
+  if (aturan && st.bagian.every((x) => x.status === "belum")) {
+    layarAturan();
+    return;
+  }
   layarPengantar(b);
 }
 
@@ -605,12 +613,15 @@ async function selesaikan() {
 // 4a. Section intro card ----------------------------------------------------------------------------------
 
 const PANDUAN_JENIS = {
-  pg: "Setiap soal tampil satu per satu. Pilih satu jawaban, lalu tekan Lanjut. Di dalam bagian ini Anda boleh kembali ke soal sebelumnya.",
+  pg: "Setiap soal tampil satu per satu. Pilih satu jawaban, lalu tekan Lanjut.",
   sikap: "Setiap soal tampil satu per satu. Pilih tindakan yang paling sesuai dengan cara Anda bekerja.",
   pasangan:
     "Bandingkan tulisan kiri dan kanan. Tekan Sama bila persis sama, Beda bila ada perbedaan sekecil apa pun. Jawaban salah mengurangi nilai, jadi bila ragu lebih baik dikosongkan.",
   tulis: "Jawab dengan kalimat Anda sendiri, singkat dan jelas.",
 };
+
+// Revision 3: the intro card of a pg section shows this line under the section's petunjuk.
+const BOLEH_KEMBALI = "Di dalam bagian ini Anda boleh kembali ke soal sebelumnya.";
 
 function layarPengantar(b) {
   const urutan = s.daftarBagian.findIndex((x) => x.kode === b.kode) + 1;
@@ -632,6 +643,7 @@ function layarPengantar(b) {
         el("div", {}, el("dt", {}, "Waktu"), el("dd", {}, formatMenit(b.detik))),
       ),
       el("p", { class: "petunjuk-bagian" }, b.petunjuk || PANDUAN_JENIS[b.jenis] || ""),
+      b.jenis === "pg" ? el("p", { class: "petunjuk-bagian" }, BOLEH_KEMBALI) : null,
       el("p", { class: "catatan" }, "Waktu mulai berjalan saat Anda menekan tombol di bawah."),
     ),
     el("p", { class: "redup" }, "Peserta: ", el("span", { class: "nama-peserta" }, s.nama)),
@@ -671,6 +683,7 @@ async function bukaBagian(kode, { masuk = false } = {}) {
     pengatur: null,
     sinkron: null, // timer of the next periodic sync
     menyinkron: false,
+    memeriksa: false, // cekWaktuHabis in flight
   };
   simpanDraf();
   hapusKodeDariAlamat();
@@ -713,11 +726,12 @@ function sembunyikanBilah() {
   $("bilah").classList.remove("hampir");
 }
 
-function petunjukBagian(d, terbuka) {
+/** The section's petunjuk inside the section: closed by default (revision 3; the intro card showed it). */
+function petunjukBagian(d) {
   if (!d.bagian.petunjuk) return null;
   return el(
     "details",
-    { class: "petunjuk", open: terbuka },
+    { class: "petunjuk" },
     el("summary", {}, "Petunjuk"),
     el("p", {}, d.bagian.petunjuk),
   );
@@ -759,7 +773,7 @@ function isiSatuSoal(d) {
   if (!soal) return [el("p", {}, "Bagian ini tidak berisi soal."), areaKirim(d)];
   const isi = soal.isi ?? {};
   const bagianSoal = [
-    petunjukBagian(d, d.posisi === 0),
+    petunjukBagian(d),
     el("h2", { class: "soal-no", tabindex: "-1" }, `Soal ${d.posisi + 1}`),
     el("div", { class: "soal-teks" }, teksBersimbol(isi.teks)),
     tabelSoal(isi.tabel),
@@ -884,7 +898,7 @@ function isiPasangan(d) {
     el(
       "section",
       { class: "soal-area" },
-      petunjukBagian(d, true),
+      petunjukBagian(d),
       el("h2", { class: "soal-no", tabindex: "-1" }, `${d.soal.length} pasangan`),
       daftar,
     ),
@@ -930,20 +944,44 @@ function areaKirim(d) {
   return wadah;
 }
 
-// Countdown: the server's sisa_detik at load and at every sync, then a local timer. The elapsed time is the
+// Countdown: the server's sisa_detik at load and at every sync, then a local timer. The time shown uses the
 // larger of the monotonic timer and the wall clock, so a phone that slept cannot show more time than is left.
+// Revision 3: only the monotonic timer (or the server) may end a section; when only the wall clock says 0,
+// cekWaktuHabis asks the server first.
 
+/** {tampil: seconds shown, monoton: seconds left by the monotonic timer alone}. */
 function sisaSekarang() {
   const d = s.sesi;
-  if (!d) return 0;
-  const lewat = Math.max(performance.now() - d.t0, Date.now() - d.w0);
-  return Math.max(0, d.sisaAwal - Math.floor(lewat / 1000));
+  if (!d) return { tampil: 0, monoton: 0 };
+  const monoton = performance.now() - d.t0;
+  const lewat = Math.max(monoton, Date.now() - d.w0);
+  return {
+    tampil: Math.max(0, d.sisaAwal - Math.floor(lewat / 1000)),
+    monoton: Math.max(0, d.sisaAwal - Math.floor(monoton / 1000)),
+  };
+}
+
+/**
+ * Re-bases both timers on the server's remaining time. The warnings at 60 s and 10 s are armed again when
+ * more time than that is left (after a wall-clock jump the flags were set while only the wall clock said 0).
+ */
+function ambilWaktuServer(d, sisaDetik) {
+  d.sisaAwal = sisaDetik;
+  d.t0 = performance.now();
+  d.w0 = Date.now();
+  if (sisaDetik > 60) d.diumumkan60 = false;
+  if (sisaDetik > 10) d.diumumkan10 = false;
+}
+
+function waktuHabis() {
+  umumkan("Waktu habis. Jawaban dikirim otomatis.", true);
+  jalankan(() => kirimBagian(true));
 }
 
 function perbaruiWaktu() {
   const d = s.sesi;
   if (!d) return;
-  const sisa = sisaSekarang();
+  const { tampil: sisa, monoton } = sisaSekarang();
   if (sisa !== d.tampilTerakhir) {
     d.tampilTerakhir = sisa;
     $("waktu").textContent = formatWaktu(sisa);
@@ -959,10 +997,59 @@ function perbaruiWaktu() {
     d.diumumkan60 = true;
     umumkan(sisa === 60 ? "Sisa waktu 1 menit." : `Sisa waktu ${sisa} detik.`, true);
   }
-  if (sisa <= 0 && !d.mengirim) {
-    umumkan("Waktu habis. Jawaban dikirim otomatis.", true);
-    jalankan(() => kirimBagian(true));
+  if (d.mengirim) return;
+  if (monoton <= 0) waktuHabis();
+  else if (sisa <= 0) cekWaktuHabis(d);
+}
+
+// How many times cekWaktuHabis asks the server before it sends anyway, and the first pause between tries
+// (doubled after each failure).
+const CEK_KALI = 3;
+const CEK_JEDA_MS = 1000;
+const tidur = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Only the wall clock says the time is over (it may have been moved forward, or the phone slept while the
+ * monotonic timer stood still): ask the server, a few times with backoff, one check at a time. An answer
+ * re-bases both timers, and the section is sent only when the server's remaining time is 0. When every try
+ * fails, the section is sent as before and the server decides.
+ */
+async function cekWaktuHabis(d) {
+  if (d.memeriksa || d.mengirim) return;
+  d.memeriksa = true;
+  const masihPerlu = () => s.sesi === d && !d.mengirim;
+  let r = null;
+  try {
+    let jeda = CEK_JEDA_MS;
+    for (let kali = 1; kali <= CEK_KALI && masihPerlu(); kali++) {
+      try {
+        r = await panggil("ujian_mulai_bagian", { p_token: s.token, p_bagian: d.kode });
+        break;
+      } catch (e) {
+        if (!(e instanceof GalatJaringan)) break; // a definite API error: retrying will not help
+        if (kali < CEK_KALI) {
+          await tidur(jeda);
+          jeda *= 2;
+        }
+      }
+    }
+  } finally {
+    d.memeriksa = false;
   }
+  if (!masihPerlu()) return;
+  if (r?.ok) {
+    ambilWaktuServer(d, r.sisa_detik);
+    perbaruiWaktu(); // sends when the server's remaining time is 0
+    return;
+  }
+  if (r && (r.kode === "BAGIAN_SALAH" || r.kode === "SUDAH_SELESAI")) {
+    hentikanPengatur();
+    hapus(kDraf(s.token, d.kode));
+    s.sesi = null;
+    layarWaktuLewat();
+    return;
+  }
+  waktuHabis();
 }
 
 function mulaiPengatur() {
@@ -1007,9 +1094,7 @@ async function sinkronWaktu() {
   }
   if (!masihPerlu()) return;
   if (r?.ok) {
-    d.sisaAwal = r.sisa_detik;
-    d.t0 = performance.now();
-    d.w0 = Date.now();
+    ambilWaktuServer(d, r.sisa_detik);
     perbaruiWaktu();
   } else if (r && (r.kode === "BAGIAN_SALAH" || r.kode === "SUDAH_SELESAI")) {
     hentikanPengatur();
@@ -1116,13 +1201,24 @@ function layarSelesai() {
 }
 
 /**
- * Only offered on the finished screen (the server said this test is finished): forgets the token and goes
- * back to the code screen with the code of the link (or of the last registration) in the address.
+ * Only offered on the finished screen (the server said this test is finished): forgets the token and the
+ * browser id (revision 3: the next person registers with a fresh klien_id, so the earlier candidate's token
+ * cannot come back by typing their number) and goes back to the code screen with the code of the link (or
+ * of the last registration) in the address.
  */
 function pesertaLain() {
+  // Another tab of this phone may have registered someone else since this screen was shown: wiping the stored
+  // token and browser id now would lock that person out. Delete nothing and show the current state instead.
+  const tersimpan = baca(K_TOKEN);
+  if (tersimpan != null && tersimpan !== s.token) {
+    location.reload();
+    return;
+  }
   const dariTautan = kodeTautan;
   const kode = POLA_KODE.test(dariTautan) ? dariTautan : normalKode(baca(K_KODE) ?? s.info?.kode);
   hapus(K_TOKEN);
+  hapus(K_KLIEN);
+  s.klienId = null;
   s.token = null;
   s.sesi = null;
   s.nama = "";
