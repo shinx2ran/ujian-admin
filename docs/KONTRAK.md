@@ -200,3 +200,39 @@ horizontal scroll. Symbols such as ● ○ ■ □ ▲ △ must render large and
    project holds nothing else); `service_role` may delete from `ujian.peserta`.
 6. **Key header.** The web app sends the publishable key in `apikey` and in `Authorization: Bearer`, exactly
    as supabase-js does.
+
+## Revision 4 (owner request: the test keeps working while the phone is offline for a while)
+
+The rule stays "the database decides": questions of a section are still handed out only when that section
+starts, and the section's clock is the database's. What changes is how long a late answer is accepted and how
+the phone behaves without a connection.
+
+1. **Late answers are accepted for 30 minutes, flagged.** The grace in `ujian._bagian_peserta` is 1800 s
+   (was 120 s). A section sent after its time is stored and scored as before, with `telat_detik` recorded
+   (shown to the owner as a flag, never used in the score). More than 30 minutes late: refused as before
+   (BAGIAN_SALAH, the section counts as blank).
+2. **A running section survives without a connection.** When a section is opened, the phone keeps a copy of
+   it in localStorage (one record per token: section, questions, and the wall-clock deadline computed from the
+   server's remaining time), next to the draft answers. The copy is removed when the section is sent or over,
+   and by "Daftarkan peserta lain di HP ini".
+   - If the app is opened or reloaded and `ujian_status` cannot be reached, a stored token with such a copy
+     opens that section from the copy (draft answers restored, tab-switch counter +1 as for any reload) and
+     counts down to the stored deadline (never more than the section's full time). The app keeps trying to
+     reach the server in the background and re-bases the clock on the first answer.
+   - When the time is over (by the local clock) the answers are frozen and the send is retried until it
+     succeeds, without a limit, also after the page is closed and opened again (the draft and the copy are
+     still there, so the app re-enters the section and sends at once). The browser's `online` event retries
+     immediately instead of waiting for the next pause.
+3. **The candidate is told what is happening.**
+   - While a send is waiting for a connection: "Belum ada sambungan internet. Jawaban Anda sudah tersimpan di
+     HP ini dan akan terkirim otomatis begitu tersambung. Jangan tutup halaman ini."
+   - Inside a running section when the background sync fails: a small notice in the top bar "Offline: jawaban
+     tersimpan di HP ini" (announced once, removed after the next successful call). It never blocks answering.
+   - Starting a section without a connection: "Belum ada sambungan internet. Waktu bagian ini belum berjalan.
+     Bagian dimulai otomatis begitu tersambung." (the call is retried as now; the clock starts only when the
+     server answers).
+4. **Not offline:** registration, and starting the next section (its questions are not on the phone yet; the
+   clock does not run while the phone waits, so the candidate loses nothing).
+5. **Known limit, accepted:** offline, the countdown rests on the phone's own clock. Someone who changes the
+   phone's clock while offline can keep a section open longer; the server then receives the section late and
+   records the lateness, which the owner sees.
