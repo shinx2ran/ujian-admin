@@ -53,7 +53,8 @@ const kDraf = (token, bagian) => `ujian.draf.${token}.${bagian}`;
 // Revision 4: the phone's copy of the running section, one per token: {kode, nama, bagian, soal, tenggat},
 // tenggat = the wall-clock deadline (ms) from the server's remaining time at its last answer. It lets a reload
 // without a connection re-open the section; it goes wherever the draft goes (section sent or over, token
-// forgotten).
+// forgotten). Revision 5: dikirim: true once the send of the section has started (written before the first
+// try); such a copy is never opened for editing again, only sent.
 const kSesi = (token) => `ujian.sesi.${token}`;
 const POLA_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const POLA_KODE = /^[A-Z0-9]{6,12}$/;
@@ -210,8 +211,8 @@ const PESAN_SUDAH_TERDAFTAR = "Nomor ini sudah terdaftar untuk ujian ini. Hubung
 // Revision 4 point 3.
 const PESAN_KIRIM_MENUNGGU =
   "Belum ada sambungan internet. Jawaban Anda sudah tersimpan di HP ini dan akan terkirim otomatis begitu tersambung. Jangan tutup halaman ini.";
-const PESAN_MULAI_MENUNGGU =
-  "Belum ada sambungan internet. Waktu bagian ini belum berjalan. Bagian dimulai otomatis begitu tersambung.";
+// Revision 5 point 4: when only the answer was lost the clock is running, which the phone cannot know.
+const PESAN_MULAI_MENUNGGU = "Belum ada sambungan internet. Bagian ini terbuka otomatis begitu tersambung.";
 const PESAN_LURING = "Offline: jawaban tersimpan di HP ini";
 
 function tahunIni() {
@@ -336,7 +337,14 @@ function bacaSalinan(token) {
 
 function simpanSalinan(d) {
   if (!d || !s.token) return;
-  tulis(kSesi(s.token), { kode: d.kode, nama: s.nama, bagian: d.bagian, soal: d.soal, tenggat: d.tenggat });
+  tulis(kSesi(s.token), {
+    kode: d.kode,
+    nama: s.nama,
+    bagian: d.bagian,
+    soal: d.soal,
+    tenggat: d.tenggat,
+    ...(d.dikirim ? { dikirim: true } : {}),
+  });
 }
 
 /** The section is sent or over: its draft and the copy go. */
@@ -661,7 +669,7 @@ async function arahkan({ masuk = false, aturan = false } = {}) {
       st = await panggil("ujian_status", { p_token: s.token });
     } catch (e) {
       if (!(e instanceof GalatJaringan)) throw e;
-      bukaDariSalinan(salinan, { masuk });
+      await bukaDariSalinan(salinan, { masuk });
       return;
     }
   } else {
@@ -748,23 +756,42 @@ function layarPengantar(b) {
 
 /**
  * Opens a section on the server (the first call starts its clock). baru: started from the intro card; while
- * that call waits for a connection the screen says the section's time is not running yet (Revision 4).
+ * that call waits for a connection the screen says so (Revision 4; wording of Revision 5 point 4).
+ * Revision 5: with the phone's copy of this section, a copy whose send has started is only sent (point 1),
+ * and a network error on the first try opens the section from the copy at once (point 3).
  */
 async function bukaBagian(kode, { masuk = false, baru = false } = {}) {
   layarMemuat("Membuka soal…");
-  let menunggu = false;
-  const r = await panggilAman(
-    "ujian_mulai_bagian",
-    { p_token: s.token, p_bagian: kode },
-    {
-      saatMenunggu() {
-        if (baru && !menunggu) {
-          menunggu = true;
-          layarMemuat(PESAN_MULAI_MENUNGGU);
-        }
+  const salinan = bacaSalinan(s.token);
+  const dariSalinan = salinan?.kode === kode ? salinan : null;
+  if (dariSalinan?.dikirim === true) {
+    await bukaDariSalinan(dariSalinan, { masuk });
+    return;
+  }
+  let r;
+  if (dariSalinan) {
+    try {
+      r = await panggil("ujian_mulai_bagian", { p_token: s.token, p_bagian: kode });
+    } catch (e) {
+      if (!(e instanceof GalatJaringan)) throw e;
+      await bukaDariSalinan(dariSalinan, { masuk });
+      return;
+    }
+  } else {
+    let menunggu = false;
+    r = await panggilAman(
+      "ujian_mulai_bagian",
+      { p_token: s.token, p_bagian: kode },
+      {
+        saatMenunggu() {
+          if (baru && !menunggu) {
+            menunggu = true;
+            layarMemuat(PESAN_MULAI_MENUNGGU);
+          }
+        },
       },
-    },
-  );
+    );
+  }
   if (!r.ok) {
     if (r.kode === "SUDAH_SELESAI") layarSelesai();
     else if (r.kode === "TOKEN_SALAH") lupakanPeserta(pesanKode(r.kode));
@@ -779,9 +806,19 @@ async function bukaBagian(kode, { masuk = false, baru = false } = {}) {
  * It opens from the copy and counts down to the stored deadline (never more than the section's full time);
  * the background sync keeps asking the server and re-bases the clock on the first answer. When the time is
  * already over by the phone's clock, the answers are frozen and sent at once (the send waits for a connection).
+ * Revision 5 point 1: a copy whose send has started goes straight to the frozen send of the draft answers
+ * (the same payload as the first try); its questions are never shown again.
  */
-function bukaDariSalinan(salinan, { masuk = false } = {}) {
+async function bukaDariSalinan(salinan, { masuk = false } = {}) {
   if (typeof salinan.nama === "string") s.nama = salinan.nama;
+  if (salinan.dikirim === true) {
+    s.sesi = sesiBaru(salinan.kode, salinan.bagian, salinan.soal, 0, salinan.tenggat);
+    s.sesi.dikirim = true;
+    hapusKodeDariAlamat();
+    layarMemuat("Mengirim jawaban…");
+    await kirimBagian(false);
+    return;
+  }
   const sisa = Math.min(salinan.bagian.detik, Math.max(0, Math.ceil((salinan.tenggat - Date.now()) / 1000)));
   pasangSesi(salinan.kode, salinan.bagian, salinan.soal, sisa, salinan.tenggat, { masuk });
   const d = s.sesi;
@@ -791,13 +828,13 @@ function bukaDariSalinan(salinan, { masuk = false } = {}) {
   }
 }
 
-/** Sets up the running section (draft answers restored), keeps its copy on the phone and shows it. */
-function pasangSesi(kode, bagian, soal, sisaDetik, tenggat, { masuk = false } = {}) {
+/** The state of a section with its draft answers restored (masuk: the reload counts as leaving once). */
+function sesiBaru(kode, bagian, soal, sisaDetik, tenggat, { masuk = false } = {}) {
   const ids = new Set(soal.map((x) => x.id));
   const draf = baca(kDraf(s.token, kode)) ?? {};
   const jawaban = {};
   for (const [id, v] of Object.entries(draf.jawaban ?? {})) if (ids.has(id) && v && typeof v === "object") jawaban[id] = v;
-  s.sesi = {
+  return {
     kode,
     bagian,
     soal,
@@ -812,11 +849,17 @@ function pasangSesi(kode, bagian, soal, sisaDetik, tenggat, { masuk = false } = 
     diumumkan60: false,
     diumumkan10: false,
     mengirim: false,
+    dikirim: false, // Revision 5: the send has started (kept in the copy)
     pengatur: null,
     sinkron: null, // timer of the next periodic sync
     menyinkron: false,
     memeriksa: false, // cekWaktuHabis in flight
   };
+}
+
+/** Sets up the running section (draft answers restored), keeps its copy on the phone and shows it. */
+function pasangSesi(kode, bagian, soal, sisaDetik, tenggat, { masuk = false } = {}) {
+  s.sesi = sesiBaru(kode, bagian, soal, sisaDetik, tenggat, { masuk });
   simpanDraf();
   simpanSalinan(s.sesi);
   hapusKodeDariAlamat();
@@ -1179,13 +1222,8 @@ async function cekWaktuHabis(d) {
     perbaruiWaktu(); // sends when the server's remaining time is 0
     return;
   }
-  if (r && (r.kode === "BAGIAN_SALAH" || r.kode === "SUDAH_SELESAI")) {
-    hentikanPengatur();
-    hapusBagianTersimpan(d.kode);
-    s.sesi = null;
-    layarWaktuLewat();
-    return;
-  }
+  // Every try failed, or the server refused the sync (Revision 5 point 2: BAGIAN_SALAH may mean the answers
+  // are already stored): send; the send's own answer decides what the candidate is told.
   waktuHabis();
 }
 
@@ -1240,10 +1278,9 @@ async function sinkronWaktu() {
     ambilWaktuServer(d, r.sisa_detik);
     perbaruiWaktu();
   } else if (r && (r.kode === "BAGIAN_SALAH" || r.kode === "SUDAH_SELESAI")) {
-    hentikanPengatur();
-    hapusBagianTersimpan(d.kode);
-    s.sesi = null;
-    layarWaktuLewat();
+    // Revision 5 point 2: not proof that the time has passed (the section may already be stored): send it
+    // (idempotent). Only the send's own BAGIAN_SALAH shows "Waktu bagian ini sudah lewat".
+    jalankan(() => kirimBagian(false));
     return;
   }
   if (masihPerlu()) jadwalkanSinkron(d);
@@ -1261,6 +1298,13 @@ async function kirimBagian(otomatis) {
   if (!d || d.mengirim) return;
   d.mengirim = true;
   hentikanPengatur();
+  // Revision 5 point 1: from here on this section is never opened for editing again; the draft (frozen now)
+  // is what every later try sends, also after a reload.
+  if (!d.dikirim) {
+    d.dikirim = true;
+    simpanDraf();
+    simpanSalinan(d);
+  }
   const jawaban = {};
   for (const soal of d.soal) {
     const j = d.jawaban[soal.id];

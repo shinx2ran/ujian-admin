@@ -1004,8 +1004,8 @@ describe("aplikasi peserta", () => {
 
 const TEKS_KIRIM_MENUNGGU =
   "Belum ada sambungan internet. Jawaban Anda sudah tersimpan di HP ini dan akan terkirim otomatis begitu tersambung. Jangan tutup halaman ini.";
-const TEKS_MULAI_MENUNGGU =
-  "Belum ada sambungan internet. Waktu bagian ini belum berjalan. Bagian dimulai otomatis begitu tersambung.";
+// Revision 5 point 4: the wording no longer claims that the clock is not running.
+const TEKS_MULAI_MENUNGGU = "Belum ada sambungan internet. Bagian ini terbuka otomatis begitu tersambung.";
 const TEKS_LURING = "Offline: jawaban tersimpan di HP ini";
 
 /** Waits until the service worker controls the page, so a reload works without a connection. */
@@ -1253,6 +1253,195 @@ describe("revision 4: offline", () => {
     await page.locator(".soal-area").waitFor({ timeout: 15000 });
     const sisa = await detikTampil(page);
     assert.ok(sisa >= 358, `the full time: ${sisa}`);
+    assert.ok(await salinanDari(page, token), "the opened section has a copy on the phone");
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------
+// Revision 5: fixes from the re-check of revision 4
+// ---------------------------------------------------------------------------------------------------------
+
+/** Waits until the page shows the questions or the frozen send overlay; returns which one ("soal"/"tirai"). */
+async function soalAtauTirai(page, ms = 15000) {
+  return tungguSampai(
+    () =>
+      page.evaluate(() =>
+        document.querySelector(".soal-area") ? "soal" : !document.getElementById("tirai").hidden ? "tirai" : null,
+      ),
+    "questions or the send overlay",
+    ms,
+  );
+}
+
+/** Waits until one of the given level-1 headings is shown; returns its text. */
+async function salahSatuJudul(page, daftarJudul, ms = 15000) {
+  return tungguSampai(
+    () =>
+      page.evaluate((d) => {
+        const t = document.querySelector("#utama h1")?.textContent ?? "";
+        return d.includes(t) ? t : null;
+      }, daftarJudul),
+    `one of the headings ${daftarJudul.join(" / ")}`,
+    ms,
+  );
+}
+
+const blokir = (rute) => rute.abort("internetdisconnected");
+
+describe("revision 5", () => {
+  test("point 1: a section whose send reached the server is not re-opened for editing by an offline reload", async () => {
+    const { ctx, page, galat } = await halamanBaru({ sw: true });
+    await daftar(page);
+    await tungguSw(page);
+    await tekan(page, "Mulai ujian");
+    await mulaiBagian(page, "Logika berhitung");
+    await pilih(page, "5");
+    await tekan(page, "Lanjut");
+    const token = await tokenDari(page);
+    // Every send reaches the server and is stored there, but its answer is lost on the way back.
+    await hook("putus", { kali: 1000, setelah: true });
+    await kirim(page);
+    await page.locator("#tirai-teks").filter({ hasText: TEKS_KIRIM_MENUNGGU }).waitFor({ timeout: 15000 });
+    await tungguSampai(async () => (await sesiDb(token, "numerik"))?.kirim_at, "the send reached the server");
+    await ctx.setOffline(true);
+    await hook("putus", { kali: 0 });
+    await page.reload();
+    assert.equal(await soalAtauTirai(page), "tirai", "the reload must not show the questions for editing");
+    await page.locator("#tirai-teks").filter({ hasText: TEKS_KIRIM_MENUNGGU }).waitFor({ timeout: 15000 });
+    assert.equal(await page.locator(".soal-area").count(), 0);
+    assert.equal((await salinanDari(page, token))?.dikirim, true, "the copy records that the send has started");
+    await ctx.setOffline(false);
+    assert.equal(await salahSatuJudul(page, ["Penalaran", "Waktu bagian ini sudah lewat"]), "Penalaran");
+    assert.deepEqual((await jawabanDb(token)).cn1.jawaban, { pilih: 1 });
+    assert.deepEqual(await kunciPeserta(page, token), []);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("point 1: a send that has not got through yet is not re-opened for editing by a reload either", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await daftar(page);
+    await tekan(page, "Mulai ujian");
+    await mulaiBagian(page, "Logika berhitung");
+    await pilih(page, "5");
+    await tekan(page, "Lanjut");
+    const token = await tokenDari(page);
+    const kiriman = [];
+    page.on("request", (q) => {
+      if (q.url().endsWith("/rpc/ujian_kirim_bagian")) kiriman.push(q.postDataJSON());
+    });
+    await page.route("**/rest/v1/rpc/ujian_kirim_bagian", blokir);
+    await kirim(page);
+    await page.locator("#tirai-teks").filter({ hasText: TEKS_KIRIM_MENUNGGU }).waitFor({ timeout: 15000 });
+    // ujian_status answers after the reload (the section is still running on the server); only sends fail.
+    await page.reload();
+    assert.equal(await soalAtauTirai(page), "tirai", "the reload must not show the questions for editing");
+    await page.locator("#tirai-teks").filter({ hasText: TEKS_KIRIM_MENUNGGU }).waitFor({ timeout: 15000 });
+    assert.equal(await page.locator(".soal-area").count(), 0);
+    await page.unroute("**/rest/v1/rpc/ujian_kirim_bagian", blokir);
+    assert.equal(await salahSatuJudul(page, ["Penalaran", "Waktu bagian ini sudah lewat"]), "Penalaran");
+    assert.deepEqual((await jawabanDb(token)).cn1.jawaban, { pilih: 1 });
+    assert.ok(kiriman.length >= 2);
+    for (const k of kiriman) assert.deepEqual(k.p_jawaban, { cn1: { pilih: 1 } }, "every try sends the same answers");
+    assert.deepEqual(await kunciPeserta(page, token), []);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("point 2: a sync answering BAGIAN_SALAH for a section already stored sends it and goes on, not 'too late'", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await daftar(page);
+    await tekan(page, "Mulai ujian");
+    await mulaiBagian(page, "Logika berhitung");
+    await pilih(page, "6");
+    const token = await tokenDari(page);
+    // The section's answers are already stored (an earlier send whose answer was lost, another tab).
+    const r = await rpc("ujian_kirim_bagian", { p_token: token, p_bagian: "numerik", p_jawaban: { cn1: { pilih: 2 } }, p_pindah_tab: 0 });
+    assert.equal(r.ok, true);
+    let kirimDicoba = 0;
+    page.on("request", (q) => {
+      if (q.url().endsWith("/rpc/ujian_kirim_bagian")) kirimDicoba += 1;
+    });
+    await sembunyikanTab(page); // the sync on return answers BAGIAN_SALAH
+    assert.equal(await salahSatuJudul(page, ["Penalaran", "Waktu bagian ini sudah lewat"]), "Penalaran");
+    assert.equal(kirimDicoba, 1, "the section was sent once after the sync");
+    assert.deepEqual((await jawabanDb(token)).cn1.jawaban, { pilih: 2 }, "the stored answers stand");
+    assert.deepEqual(await kunciPeserta(page, token), []);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("point 2: 'too late' is shown only after the send itself is refused", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await daftar(page);
+    await tekan(page, "Mulai ujian");
+    await mulaiBagian(page, "Logika berhitung");
+    await pilih(page, "5");
+    const token = await tokenDari(page);
+    await hook("geser-waktu", { token, bagian: "numerik", detik: 360 + 1900 });
+    const kiriman = [];
+    page.on("request", (q) => {
+      if (q.url().endsWith("/rpc/ujian_kirim_bagian")) kiriman.push(q.postDataJSON());
+    });
+    await sembunyikanTab(page); // the sync answers BAGIAN_SALAH: more than 30 minutes late
+    assert.equal(await salahSatuJudul(page, ["Penalaran", "Waktu bagian ini sudah lewat"]), "Waktu bagian ini sudah lewat");
+    assert.equal(kiriman.length, 1, "the answers were offered to the server first");
+    assert.deepEqual(kiriman[0].p_jawaban, { cn1: { pilih: 1 } });
+    assert.deepEqual(await jawabanDb(token), {}, "refused: nothing stored");
+    assert.deepEqual(await kunciPeserta(page, token), []);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("point 3: status answers but the section call does not: the section opens from the copy and syncs in the background", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await daftar(page);
+    await tekan(page, "Mulai ujian");
+    await mulaiBagian(page, "Logika berhitung");
+    await pilih(page, "5");
+    await tekan(page, "Lanjut");
+    const token = await tokenDari(page);
+    assert.ok(await salinanDari(page, token), "the running section has a copy on the phone");
+    await page.route("**/rest/v1/rpc/ujian_mulai_bagian", blokir);
+    await page.reload();
+    await page.locator(".soal-area").waitFor({ timeout: 8000 });
+    assert.equal(await page.locator("#bilah-posisi").textContent(), "Soal 2 dari 2");
+    const sisa = await detikTampil(page);
+    assert.ok(sisa > 300 && sisa <= 360, `countdown from the copy: ${sisa}`);
+    await page.locator("#bilah-luring").filter({ hasText: TEKS_LURING }).waitFor();
+    await tekan(page, "Kembali");
+    assert.match(await page.locator("label.opsi.dipilih").textContent(), /^[A-D]5$/);
+    // The connection comes back: the background sync gets through and the notice goes.
+    await hook("geser-waktu", { token, bagian: "numerik", detik: 100 });
+    await page.unroute("**/rest/v1/rpc/ujian_mulai_bagian", blokir);
+    await tungguSampai(async () => !(await page.locator("#bilah-luring").isVisible()), "offline notice removed", 15000);
+    await tungguSampai(async () => (await detikTampil(page)) <= 262, "re-based on the server's time");
+    await tekan(page, "Lanjut");
+    await kirim(page);
+    await judul(page, "Penalaran").waitFor({ timeout: 15000 });
+    assert.deepEqual((await jawabanDb(token)).cn1.jawaban, { pilih: 1 });
+    assert.equal((await sesiDb(token, "numerik")).pindah_tab, 1, "the reload counts as leaving once");
+    assert.deepEqual(await kunciPeserta(page, token), []);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("point 4: a start whose answer was lost says only that the section opens when connected, and opens by itself", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await daftar(page);
+    await tekan(page, "Mulai ujian");
+    await judul(page, "Logika berhitung").waitFor();
+    const token = await tokenDari(page);
+    // The start reaches the server (its clock runs) but the first three answers are lost.
+    await hook("putus", { kali: 3, setelah: true });
+    await tekan(page, "Mulai bagian ini");
+    await page.getByText(TEKS_MULAI_MENUNGGU, { exact: true }).waitFor({ timeout: 10000 });
+    assert.ok((await sesiDb(token, "numerik"))?.mulai_at, "the clock is running on the server");
+    assert.equal(await page.getByText("Waktu bagian ini belum berjalan", { exact: false }).count(), 0);
+    await page.locator(".soal-area").waitFor({ timeout: 15000 });
+    assert.ok((await detikTampil(page)) <= 356, "the server's clock, not a fresh one");
     assert.ok(await salinanDari(page, token), "the opened section has a copy on the phone");
     assert.deepEqual(galat, []);
     await ctx.close();
