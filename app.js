@@ -106,10 +106,15 @@ function umumkan(teks, mendesak = false) {
   }, 50);
 }
 
+/** replaceChildren would print a null or false entry as text ("null"); el() skips them, so does this. */
+function adaSaja(isi) {
+  return isi.flat(Infinity).filter((x) => x != null && x !== false);
+}
+
 /** Shows one screen. The history entry is replaced, never pushed: Back cannot step inside the test. */
 function tampil(nama, ...isi) {
   if (nama !== "soal") sembunyikanBilah();
-  utama.replaceChildren(...isi);
+  utama.replaceChildren(...adaSaja(isi));
   utama.dataset.layar = nama;
   try {
     history.replaceState({ layar: nama }, "", location.href);
@@ -946,7 +951,7 @@ function tampilkanSoal() {
   if (!d) return;
   const isi = d.bagian.jenis === "pasangan" ? isiPasangan(d) : isiSatuSoal(d);
   if (utama.dataset.layar === "soal") {
-    utama.replaceChildren(...isi);
+    utama.replaceChildren(...adaSaja(isi));
     window.scrollTo(0, 0);
     utama.querySelector(".soal-no")?.focus({ preventScroll: true });
   } else {
