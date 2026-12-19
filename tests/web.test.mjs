@@ -1428,6 +1428,48 @@ describe("revision 5", () => {
     await ctx.close();
   });
 
+  test("point 3: with the phone clock ahead, a failed section call does not send a section the server still runs", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await daftar(page);
+    await tekan(page, "Mulai ujian");
+    await mulaiBagian(page, "Logika berhitung");
+    await pilih(page, "5");
+    const token = await tokenDari(page);
+    // The phone's clock jumps 10 minutes ahead while the page is closed; ujian_status still answers.
+    await ctx.addInitScript(() => {
+      const asli = Date.now;
+      Date.now = () => asli() + 600000;
+    });
+    await page.route("**/rest/v1/rpc/ujian_mulai_bagian", blokir);
+    await page.reload();
+    await page.locator(".soal-area").waitFor({ timeout: 8000 });
+    await new Promise((r) => setTimeout(r, 3000));
+    assert.equal((await sesiDb(token, "numerik")).kirim_at, null, "the section must not be sent");
+    assert.equal(await soalAtauTirai(page), "soal", "the questions stay open");
+    const sisa = await detikTampil(page);
+    assert.ok(sisa > 300 && sisa <= 360, `countdown from the status answer, not the phone clock: ${sisa}`);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("point 3: a failed section call counts down from the time ujian_status gave, not from the copy", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await daftar(page);
+    await tekan(page, "Mulai ujian");
+    await mulaiBagian(page, "Logika berhitung");
+    await pilih(page, "5");
+    const token = await tokenDari(page);
+    // No sync gets through from here on, so the copy keeps its full deadline (about 355 s away).
+    await page.route("**/rest/v1/rpc/ujian_mulai_bagian", blokir);
+    await hook("geser-waktu", { token, bagian: "numerik", detik: 300 }); // about 60 s left on the server
+    await page.reload();
+    await page.locator(".soal-area").waitFor({ timeout: 8000 });
+    const sisa = await detikTampil(page);
+    assert.ok(sisa > 30 && sisa <= 60, `the server said about 60 s; shown ${sisa}`);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
   test("point 4: a start whose answer was lost says only that the section opens when connected, and opens by itself", async () => {
     const { ctx, page, galat } = await halamanBaru();
     await daftar(page);

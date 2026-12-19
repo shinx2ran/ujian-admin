@@ -257,3 +257,11 @@ the phone behaves without a connection.
 5. **A candidate who went away mid-test** (a later section never started) is not `tuntas` and gets no grade;
    the results page shows them as "Belum selesai" with the scores of what they sent. Unchanged; the deadline
    report names them.
+6. **The point 3 path counts down from the status answer.** When `ujian_status` has just answered and only the
+   section call failed, the section opened from the copy starts from the `sisa_detik` of that status answer
+   (and the copy's deadline is re-based on it), never from the phone's wall clock. The wall clock is used only
+   when the server could not be reached at all (Revision 4's offline resume).
+7. **Known limit: two tabs of one phone.** A stale second tab that still shows an earlier section sends that
+   section when its sync is refused and, while its send waits, replaces the copy of the section running in
+   the first tab. An offline reload of the first tab then waits for a connection instead of reopening its
+   section; no answer is lost and it clears when the connection is back. Accepted.

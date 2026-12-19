@@ -693,7 +693,7 @@ async function arahkan({ masuk = false, aturan = false } = {}) {
     return;
   }
   if (b.status === "berjalan") {
-    await bukaBagian(b.kode, { masuk });
+    await bukaBagian(b.kode, { masuk, sisaServer: b.sisa_detik });
     return;
   }
   if (aturan && st.bagian.every((x) => x.status === "belum")) {
@@ -760,7 +760,7 @@ function layarPengantar(b) {
  * Revision 5: with the phone's copy of this section, a copy whose send has started is only sent (point 1),
  * and a network error on the first try opens the section from the copy at once (point 3).
  */
-async function bukaBagian(kode, { masuk = false, baru = false } = {}) {
+async function bukaBagian(kode, { masuk = false, baru = false, sisaServer = null } = {}) {
   layarMemuat("Membuka soal…");
   const salinan = bacaSalinan(s.token);
   const dariSalinan = salinan?.kode === kode ? salinan : null;
@@ -774,7 +774,7 @@ async function bukaBagian(kode, { masuk = false, baru = false } = {}) {
       r = await panggil("ujian_mulai_bagian", { p_token: s.token, p_bagian: kode });
     } catch (e) {
       if (!(e instanceof GalatJaringan)) throw e;
-      await bukaDariSalinan(dariSalinan, { masuk });
+      await bukaDariSalinan(dariSalinan, { masuk, sisaServer });
       return;
     }
   } else {
@@ -808,8 +808,11 @@ async function bukaBagian(kode, { masuk = false, baru = false } = {}) {
  * already over by the phone's clock, the answers are frozen and sent at once (the send waits for a connection).
  * Revision 5 point 1: a copy whose send has started goes straight to the frozen send of the draft answers
  * (the same payload as the first try); its questions are never shown again.
+ * sisaServer: the remaining seconds ujian_status has just given for this section (the section call itself
+ * failed). The countdown then starts from that answer, never from the phone's clock: a wrong phone clock
+ * alone must neither send a section the server still runs nor show time the server does not give.
  */
-async function bukaDariSalinan(salinan, { masuk = false } = {}) {
+async function bukaDariSalinan(salinan, { masuk = false, sisaServer = null } = {}) {
   if (typeof salinan.nama === "string") s.nama = salinan.nama;
   if (salinan.dikirim === true) {
     s.sesi = sesiBaru(salinan.kode, salinan.bagian, salinan.soal, 0, salinan.tenggat);
@@ -819,8 +822,13 @@ async function bukaDariSalinan(salinan, { masuk = false } = {}) {
     await kirimBagian(false);
     return;
   }
-  const sisa = Math.min(salinan.bagian.detik, Math.max(0, Math.ceil((salinan.tenggat - Date.now()) / 1000)));
-  pasangSesi(salinan.kode, salinan.bagian, salinan.soal, sisa, salinan.tenggat, { masuk });
+  const dariServer = Number.isFinite(sisaServer) && sisaServer >= 0;
+  const sisa = Math.min(
+    salinan.bagian.detik,
+    dariServer ? Math.floor(sisaServer) : Math.max(0, Math.ceil((salinan.tenggat - Date.now()) / 1000)),
+  );
+  const tenggat = dariServer ? Date.now() + sisa * 1000 : salinan.tenggat;
+  pasangSesi(salinan.kode, salinan.bagian, salinan.soal, sisa, tenggat, { masuk });
   const d = s.sesi;
   if (d && !d.mengirim) {
     tandaLuring(true);
