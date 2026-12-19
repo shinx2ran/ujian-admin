@@ -1491,6 +1491,21 @@ describe("revision 5", () => {
     await ctx.close();
   });
 
+  test("a question that is not the last one shows no stray text under its buttons", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await daftar(page);
+    await tekan(page, "Mulai ujian");
+    await mulaiBagian(page, "Logika berhitung");
+    assert.equal(await page.locator("#bilah-posisi").textContent(), "Soal 1 dari 2");
+    assert.doesNotMatch(await page.locator("main").innerText(), /null|undefined/, "first render");
+    await tekan(page, "Lanjut");
+    await tekan(page, "Kembali");
+    assert.equal(await page.locator("#bilah-posisi").textContent(), "Soal 1 dari 2");
+    assert.doesNotMatch(await page.locator("main").innerText(), /null|undefined/, "after moving between questions");
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
   test("point 4: a start whose answer was lost says only that the section opens when connected, and opens by itself", async () => {
     const { ctx, page, galat } = await halamanBaru();
     await daftar(page);
