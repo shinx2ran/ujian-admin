@@ -76,7 +76,7 @@ With the SQL editor or the service role key (never in the browser):
 
 - `select * from ujian.v_belum_dinilai` lists complete candidates whose written answer is not graded yet,
   with the question, rubric and their text. Complete (`tuntas` in `v_hasil`) means the candidate pressed the
-  final button, or every section was sent or its time plus the 2-minute grace has passed (a phone that died
+  final button, or every section was sent or its time plus the 30-minute grace has passed (a phone that died
   at the end still gets graded).
 - The grader writes one row per candidate into `ujian.penilaian` (`skor_tulis` 0..4, `alasan_tulis`,
   `ringkasan`, `kekuatan`, `perhatian`, `rekomendasi` = `lanjut` / `pertimbangkan` / `tidak`).

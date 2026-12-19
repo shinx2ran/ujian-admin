@@ -236,3 +236,24 @@ the phone behaves without a connection.
 5. **Known limit, accepted:** offline, the countdown rests on the phone's own clock. Someone who changes the
    phone's clock while offline can keep a section open longer; the server then receives the section late and
    records the lateness, which the owner sees.
+
+## Revision 5 (after the re-check of revision 4; these override the text above)
+
+1. **A section whose send was started is never opened for editing again.** The stored copy records that the
+   send of its section has started (`dikirim: true`, written before the first try). Opening from a copy with
+   that mark goes straight to the frozen "waiting to send" state and retries the send; it never shows the
+   questions for editing.
+2. **"Too late" is said only when the server refused the answers.** When a sync (`ujian_mulai_bagian`) answers
+   BAGIAN_SALAH for the section on screen, the app does not conclude that the time has passed: it sends the
+   section (`ujian_kirim_bagian`, idempotent). ok: the answers are (or already were) stored, go on to the next
+   section. BAGIAN_SALAH from the send: only then "Waktu bagian ini sudah lewat".
+3. **A copy is also used when only the section call fails.** When `ujian_status` answered that a section is
+   running but `ujian_mulai_bagian` cannot be reached (network error on the first try) and the phone holds the
+   copy of that section, the section opens from the copy at once and the sync continues in the background.
+4. **Honest wording when a section cannot be started.** The text is "Belum ada sambungan internet. Bagian ini
+   terbuka otomatis begitu tersambung." Normally the clock has not started; when the request reached the
+   server and only its answer was lost, the clock is running, which the phone cannot know. Accepted: the time
+   of such an outage is lost for that section.
+5. **A candidate who went away mid-test** (a later section never started) is not `tuntas` and gets no grade;
+   the results page shows them as "Belum selesai" with the scores of what they sent. Unchanged; the deadline
+   report names them.

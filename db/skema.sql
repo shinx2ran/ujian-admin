@@ -131,8 +131,8 @@ drop function if exists ujian._teks(jsonb);
 -- ---------------------------------------------------------------------------------------------------------
 
 -- Every section for one candidate at time p_now, in order, with its status:
--- 'belum' (not started), 'berjalan' (running), 'selesai' (sent, or its time plus the 120 s grace has passed).
--- The 120 s grace lives only here; ujian_kirim_bagian relies on status 'berjalan'.
+-- 'belum' (not started), 'berjalan' (running), 'selesai' (sent, or its time plus the 1800 s grace has passed).
+-- The 1800 s grace (Revision 4) lives only here; ujian_kirim_bagian relies on status 'berjalan'.
 create function ujian._bagian_peserta(p_peserta uuid, p_now timestamptz)
 returns table (kode text, urut int, judul text, petunjuk text, jenis text, jumlah int, detik int, status text,
                sisa_detik int)
@@ -150,13 +150,13 @@ as $$
          case
            when sb.mulai_at is null then 'belum'
            when sb.kirim_at is not null then 'selesai'
-           when p_now > sb.mulai_at + make_interval(secs => b.detik + 120) then 'selesai'
+           when p_now > sb.mulai_at + make_interval(secs => b.detik + 1800) then 'selesai'
            else 'berjalan'
          end,
          case
            when sb.mulai_at is null then b.detik
            when sb.kirim_at is not null then 0
-           when p_now > sb.mulai_at + make_interval(secs => b.detik + 120) then 0
+           when p_now > sb.mulai_at + make_interval(secs => b.detik + 1800) then 0
            else greatest(0, floor(extract(epoch from (sb.mulai_at + make_interval(secs => b.detik)) - p_now)))::int
          end
     from ujian.bagian b
@@ -659,7 +659,7 @@ begin
 
   v_now := clock_timestamp();
   if (select x.status from ujian._bagian_peserta(v_p.id, v_now) x where x.kode = v_b.kode) <> 'berjalan' then
-    -- More than 120 s late: refused, the section counts as blank.
+    -- More than 1800 s (30 minutes) late: refused, the section counts as blank.
     return jsonb_build_object('ok', false, 'kode', 'BAGIAN_SALAH');
   end if;
 

@@ -663,10 +663,10 @@ describe("ujian_mulai_bagian: order, clock and questions", () => {
     assert.ok(urutan.size > 1, "orders differ between candidates and questions");
   });
 
-  test("a section whose time + 120 s has passed is selesai: it cannot be opened or sent, the next one can start", async () => {
+  test("a section whose time + 1800 s has passed is selesai: it cannot be opened or sent, the next one can start", async () => {
     const token = await daftar();
     await mulai(token, "numerik");
-    await geser(token, "numerik", 360 + 121);
+    await geser(token, "numerik", 360 + 1801);
     const st = await status(token);
     assert.deepEqual([st.bagian[0].status, st.bagian[0].sisa_detik], ["selesai", 0]);
     assert.deepEqual(await mulai(token, "numerik"), ditolak("BAGIAN_SALAH"));
@@ -677,7 +677,7 @@ describe("ujian_mulai_bagian: order, clock and questions", () => {
     assert.equal((await mulai(token, "penalaran")).ok, true);
   });
 
-  test("inside the 120 s grace the section is still running with 0 s left, and a late send is stored and scored", async () => {
+  test("inside the 1800 s grace the section is still running with 0 s left, and a late send is stored and scored", async () => {
     const token = await daftar();
     await mulai(token, "numerik");
     await geser(token, "numerik", 360 + 30);
@@ -690,15 +690,53 @@ describe("ujian_mulai_bagian: order, clock and questions", () => {
     assert.equal((await jawabanDb(token)).cn1.poin, "1");
   });
 
-  test("just under 120 s late is accepted, just over is refused", async () => {
+  test("just under 1800 s late is accepted, just over is refused", async () => {
     const a = await daftar();
     await mulai(a, "numerik");
-    await geser(a, "numerik", 360 + 118);
+    await geser(a, "numerik", 360 + 1798);
     assert.equal((await kirim(a, "numerik")).ok, true);
     const b = await daftar();
     await mulai(b, "numerik");
-    await geser(b, "numerik", 360 + 120.5);
+    await geser(b, "numerik", 360 + 1800.5);
     assert.deepEqual(await kirim(b, "numerik"), ditolak("BAGIAN_SALAH"));
+  });
+
+  test("revision 4: a send 5 minutes late is accepted, flagged with telat_detik about 300, and scored", async () => {
+    const token = await daftar();
+    await mulai(token, "numerik");
+    await geser(token, "numerik", 360 + 300);
+    const st = await status(token);
+    assert.deepEqual([st.bagian[0].status, st.bagian[0].sisa_detik], ["berjalan", 0]);
+    assert.deepEqual(await kirim(token, "numerik", { cn1: { pilih: 1 }, cn2: { pilih: 0 } }),
+      { ok: true, berikut: "penalaran" });
+    const [s] = await sesiDb(token);
+    assert.ok(s.kirim_at instanceof Date);
+    assert.ok(s.telat_detik >= 300 && s.telat_detik <= 302, String(s.telat_detik));
+    const j = await jawabanDb(token);
+    assert.equal(j.cn1.poin, "1");
+    assert.equal(j.cn2.poin, "0");
+  });
+
+  test("revision 4: a send 31 minutes late is refused and the section counts as blank", async () => {
+    const token = await daftar();
+    await mulai(token, "numerik");
+    await geser(token, "numerik", 360 + 31 * 60);
+    assert.deepEqual(await kirim(token, "numerik", { cn1: { pilih: 1 } }), ditolak("BAGIAN_SALAH"));
+    assert.deepEqual(await jawabanDb(token), {});
+    const [s] = await sesiDb(token);
+    assert.equal(s.kirim_at, null);
+    assert.equal(s.telat_detik, null);
+  });
+
+  test("revision 4: the next section cannot open while the previous one is unsent inside its grace; it can after", async () => {
+    const token = await daftar();
+    await mulai(token, "numerik");
+    await geser(token, "numerik", 360 + 1700);
+    assert.deepEqual(await mulai(token, "penalaran"), ditolak("BAGIAN_SALAH"));
+    assert.deepEqual((await status(token)).bagian.slice(0, 2).map((b) => b.status), ["berjalan", "belum"]);
+    await geser(token, "numerik", 101);
+    assert.equal((await status(token)).bagian[0].status, "selesai");
+    assert.equal((await mulai(token, "penalaran")).ok, true);
   });
 });
 
@@ -831,7 +869,7 @@ describe("ujian_selesai", () => {
     const token = await daftar();
     await kerjakan(token, URUTAN.slice(0, 5));
     await mulai(token, "tulis");
-    await geser(token, "tulis", 180 + 121);
+    await geser(token, "tulis", 180 + 1801);
     assert.deepEqual(await selesai(token), { ok: true });
     assert.deepEqual(await mulai(token, "tulis"), ditolak("SUDAH_SELESAI"));
     assert.deepEqual(await mulai(token, "numerik"), ditolak("SUDAH_SELESAI"));
@@ -971,11 +1009,11 @@ describe("v_hasil and v_belum_dinilai", () => {
     assert.deepEqual(await diBelumDinilai(semuaKirim), [
       { soal_id: "cw1", jawaban_teks: "Contoh terkirim" }, { soal_id: "cw2", jawaban_teks: "" }]);
 
-    // The last section started and never sent: complete only once its time plus the 120 s grace has passed.
+    // The last section started and never sent: complete only once its time plus the 1800 s grace has passed.
     const habis = await daftar();
     await kerjakan(habis, URUTAN.slice(0, 5));
     await mulai(habis, "tulis");
-    await geser(habis, "tulis", 180 + 119);
+    await geser(habis, "tulis", 180 + 1799);
     assert.equal(await tuntas(habis), false);
     assert.deepEqual(await diBelumDinilai(habis), []);
     await geser(habis, "tulis", 2);

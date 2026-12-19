@@ -1,6 +1,6 @@
 // Service worker: keeps the app shell available (cache-first), never touches API calls.
 // Raise VERSI whenever any shell file changes (including config.js), so phones load the new files.
-const VERSI = "ujian-v4";
+const VERSI = "ujian-v5";
 const SHELL = [
   "./",
   "./index.html",

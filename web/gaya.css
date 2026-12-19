@@ -349,6 +349,16 @@ form .tombol {
   background: var(--aksen);
   transition: width 0.2s ease;
 }
+/* Revision 4: the small notice while the background sync cannot reach the server */
+.bilah-luring {
+  grid-column: 1 / -1;
+  margin-top: 0.3rem;
+  padding: 0.1rem 0.5rem;
+  font-size: 0.85rem;
+  color: #5c4300;
+  background: #fff4d1;
+  border-radius: 6px;
+}
 
 /* Questions */
 .soal-area {

@@ -997,3 +997,264 @@ describe("aplikasi peserta", () => {
     await ctx.close();
   });
 });
+
+// ---------------------------------------------------------------------------------------------------------
+// Revision 4: the test keeps working while the phone is offline for a while
+// ---------------------------------------------------------------------------------------------------------
+
+const TEKS_KIRIM_MENUNGGU =
+  "Belum ada sambungan internet. Jawaban Anda sudah tersimpan di HP ini dan akan terkirim otomatis begitu tersambung. Jangan tutup halaman ini.";
+const TEKS_MULAI_MENUNGGU =
+  "Belum ada sambungan internet. Waktu bagian ini belum berjalan. Bagian dimulai otomatis begitu tersambung.";
+const TEKS_LURING = "Offline: jawaban tersimpan di HP ini";
+
+/** Waits until the service worker controls the page, so a reload works without a connection. */
+async function tungguSw(page) {
+  await page.evaluate(() => navigator.serviceWorker.ready);
+  await tungguSampai(() => page.evaluate(() => !!navigator.serviceWorker.controller), "page controlled by the worker");
+}
+
+/** The phone's stored copy of the running section (null when there is none). */
+const salinanDari = (page, token) => page.evaluate((t) => JSON.parse(localStorage.getItem(`ujian.sesi.${t}`)), token);
+
+/** Every stored copy or draft key of this token. */
+const kunciPeserta = (page, token) =>
+  page.evaluate(
+    (t) => Object.keys(localStorage).filter((k) => k.startsWith(`ujian.sesi.${t}`) || k.startsWith(`ujian.draf.${t}.`)),
+    token,
+  );
+
+/** Moves the page's wall clock forward (as if the phone had been offline that long). */
+const majukanJam = (page, ms) =>
+  page.evaluate((x) => {
+    const asli = Date.now;
+    Date.now = () => asli() + x;
+  }, ms);
+
+describe("revision 4: offline", () => {
+  test("offline past the deadline: the frozen section is sent once the connection is back, late and scored", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await daftar(page);
+    await tekan(page, "Mulai ujian");
+    await mulaiBagian(page, "Logika berhitung");
+    await pilih(page, "5");
+    const token = await tokenDari(page);
+    await ctx.setOffline(true);
+    // The server's deadline passes by 5 minutes while the phone is offline, and so does the phone's clock.
+    await hook("geser-waktu", { token, bagian: "numerik", detik: 360 + 300 });
+    await majukanJam(page, 600000);
+    await page.locator("#tirai-teks").filter({ hasText: TEKS_KIRIM_MENUNGGU }).waitFor({ timeout: 15000 });
+    assert.equal(await page.locator("#tirai").isVisible(), true, "answers are frozen while the send waits");
+    assert.equal((await sesiDb(token, "numerik")).kirim_at, null);
+    await ctx.setOffline(false);
+    await judul(page, "Penalaran").waitFor({ timeout: 15000 });
+    await page.getByRole("button", { name: "Mulai bagian ini", exact: true }).waitFor();
+    const sb = await sesiDb(token, "numerik");
+    assert.ok(sb.kirim_at);
+    assert.ok(sb.telat_detik >= 300 && sb.telat_detik <= 320, `telat_detik ${sb.telat_detik}`);
+    const j = await jawabanDb(token);
+    assert.deepEqual(j.cn1.jawaban, { pilih: 1 });
+    assert.equal(Number(j.cn1.poin), 1);
+    assert.deepEqual(await kunciPeserta(page, token), []);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("a reload without a connection re-opens the running section from the phone's copy, re-based once online", async () => {
+    const { ctx, page, galat } = await halamanBaru({ sw: true });
+    await daftar(page);
+    await tungguSw(page);
+    await tekan(page, "Mulai ujian");
+    await mulaiBagian(page, "Logika berhitung");
+    await pilih(page, "6");
+    await tekan(page, "Lanjut");
+    const token = await tokenDari(page);
+    // The server's clock moves on 100 s and the page syncs: the copy's deadline follows the server.
+    await hook("geser-waktu", { token, bagian: "numerik", detik: 100 });
+    await sembunyikanTab(page);
+    await tungguSampai(async () => (await detikTampil(page)) <= 262, "synced with the server");
+    await tungguSampai(async () => (await salinanDari(page, token))?.tenggat < Date.now() + 262000, "copy refreshed");
+    const salinan = await salinanDari(page, token);
+    assert.equal(salinan.kode, "numerik");
+    assert.deepEqual(salinan.soal.map((x) => x.id), ["cn1", "cn2"]);
+
+    await ctx.setOffline(true);
+    await page.reload();
+    await page.locator(".soal-area").waitFor({ timeout: 15000 });
+    assert.equal(await page.locator("#bilah-posisi").textContent(), "Soal 2 dari 2");
+    const harapan = Math.ceil((salinan.tenggat - Date.now()) / 1000);
+    const sisa = await detikTampil(page);
+    assert.ok(Math.abs(sisa - harapan) <= 3 && sisa < 300, `countdown ${sisa}, stored deadline says ${harapan}`);
+    await page.locator("#bilah-luring").filter({ hasText: TEKS_LURING }).waitFor();
+    await tekan(page, "Kembali");
+    assert.match(await page.locator("label.opsi.dipilih").textContent(), /^[A-D]6$/);
+
+    // While offline the server's clock moves on another 60 s; back online the countdown is re-based on it.
+    await hook("geser-waktu", { token, bagian: "numerik", detik: 60 });
+    await ctx.setOffline(false);
+    await tungguSampai(async () => (await detikTampil(page)) <= 202, "re-based on the server's time", 15000);
+    await tungguSampai(async () => !(await page.locator("#bilah-luring").isVisible()), "offline notice removed");
+    await tekan(page, "Lanjut");
+    await kirim(page);
+    await judul(page, "Penalaran").waitFor({ timeout: 15000 });
+    const j = await jawabanDb(token);
+    assert.deepEqual(j.cn1.jawaban, { pilih: 2 });
+    assert.equal((await sesiDb(token, "numerik")).pindah_tab, 2, "one tab switch plus one for the reload");
+    assert.deepEqual(await kunciPeserta(page, token), []);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("a reload without a connection after the local time is over waits, then sends by itself", async () => {
+    const { ctx, page, galat } = await halamanBaru({ sw: true });
+    await daftar(page);
+    await tungguSw(page);
+    await tekan(page, "Mulai ujian");
+    await mulaiBagian(page, "Logika berhitung");
+    await pilih(page, "5");
+    const token = await tokenDari(page);
+    assert.ok(await salinanDari(page, token), "the running section has a copy on the phone");
+    await ctx.setOffline(true);
+    // As if the phone had been closed past the deadline: the copy's deadline is over, and so is the server's
+    // (within the grace).
+    await hook("geser-waktu", { token, bagian: "numerik", detik: 365 });
+    await page.evaluate((t) => {
+      const k = `ujian.sesi.${t}`;
+      const v = JSON.parse(localStorage.getItem(k));
+      v.tenggat = Date.now() - 5000;
+      localStorage.setItem(k, JSON.stringify(v));
+    }, token);
+    await page.reload();
+    await page.locator("#tirai-teks").filter({ hasText: TEKS_KIRIM_MENUNGGU }).waitFor({ timeout: 15000 });
+    assert.equal((await sesiDb(token, "numerik")).kirim_at, null);
+    await ctx.setOffline(false);
+    await judul(page, "Penalaran").waitFor({ timeout: 15000 });
+    const sb = await sesiDb(token, "numerik");
+    assert.ok(sb.kirim_at);
+    assert.deepEqual((await jawabanDb(token)).cn1.jawaban, { pilih: 1 });
+    assert.deepEqual(await kunciPeserta(page, token), []);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("the browser's online event retries a waiting send at once", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await daftar(page);
+    await tekan(page, "Mulai ujian");
+    await mulaiBagian(page, "Logika berhitung");
+    await pilih(page, "5");
+    await tekan(page, "Lanjut");
+    const token = await tokenDari(page);
+    let gagal = 0;
+    page.on("requestfailed", (q) => {
+      if (q.url().endsWith("/rpc/ujian_kirim_bagian")) gagal += 1;
+    });
+    await ctx.setOffline(true);
+    await kirim(page);
+    // Tries at about 0, 1, 3 and 7 s; after the fourth failure the next pause is 8 s.
+    await tungguSampai(() => gagal >= 4, "four failed sends", 15000);
+    await new Promise((r) => setTimeout(r, 300));
+    const t = Date.now();
+    await ctx.setOffline(false);
+    await judul(page, "Penalaran").waitFor({ timeout: 15000 });
+    const ms = Date.now() - t;
+    assert.ok(ms < 3000, `sent ${ms} ms after the connection came back (the pause had about 7.7 s left)`);
+    assert.ok((await sesiDb(token, "numerik")).kirim_at);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("more than 30 minutes late: the section is over, and the copy and the draft are gone", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await daftar(page);
+    await tekan(page, "Mulai ujian");
+    await mulaiBagian(page, "Logika berhitung");
+    await pilih(page, "5");
+    const token = await tokenDari(page);
+    await ctx.setOffline(true);
+    await hook("geser-waktu", { token, bagian: "numerik", detik: 360 + 1900 });
+    await majukanJam(page, 3000000);
+    await page.locator("#tirai-teks").filter({ hasText: TEKS_KIRIM_MENUNGGU }).waitFor({ timeout: 15000 });
+    assert.ok(await salinanDari(page, token), "the copy is kept while the send waits");
+    assert.ok(await page.evaluate((t) => localStorage.getItem(`ujian.draf.${t}.numerik`), token), "and the draft");
+    await ctx.setOffline(false);
+    await judul(page, "Waktu bagian ini sudah lewat").waitFor({ timeout: 15000 });
+    assert.equal(await page.locator("#tirai").isVisible(), false);
+    assert.deepEqual(await kunciPeserta(page, token), []);
+    assert.deepEqual(await jawabanDb(token), {});
+    await tekan(page, "Lanjut");
+    await judul(page, "Penalaran").waitFor();
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("\"Daftarkan peserta lain di HP ini\" leaves no copy or draft of the previous candidate", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await daftar(page);
+    await tekan(page, "Mulai ujian");
+    await mulaiBagian(page, "Logika berhitung");
+    await pilih(page, "5");
+    const token = await tokenDari(page);
+    assert.ok(await salinanDari(page, token), "the running section has a copy on the phone");
+    await selesaikanLewatApi(token);
+    await page.reload();
+    await judul(page, "Terima kasih").waitFor();
+    assert.deepEqual(await kunciPeserta(page, token), [], "the finished screen leaves no copy");
+    // A copy written late (e.g. by another tab of this phone) is removed by the button as well.
+    await page.evaluate((t) => {
+      localStorage.setItem(`ujian.sesi.${t}`, JSON.stringify({ kode: "tulis" }));
+      localStorage.setItem(`ujian.draf.${t}.tulis`, "{}");
+    }, token);
+    await tekan(page, "Daftarkan peserta lain di HP ini");
+    await judul(page, "Ujian Seleksi Admin").waitFor();
+    assert.deepEqual(await kunciPeserta(page, token), []);
+    assert.equal(await tokenDari(page), null);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("the top bar says offline while the background sync fails; answering stays possible", async () => {
+    const { ctx, page, galat } = await halamanBaru({ init: () => (window.__ujianSinkronMs = 1000) });
+    await daftar(page);
+    await tekan(page, "Mulai ujian");
+    await mulaiBagian(page, "Logika berhitung");
+    const token = await tokenDari(page);
+    assert.equal(await page.locator("#bilah-luring").isVisible(), false);
+    await ctx.setOffline(true);
+    await page.locator("#bilah-luring").filter({ hasText: TEKS_LURING }).waitFor({ timeout: 10000 });
+    await tungguSampai(async () => (await page.locator("#umum").textContent()) === TEKS_LURING, "announced");
+    await pilih(page, "5");
+    assert.equal(await page.locator("label.opsi.dipilih").count(), 1);
+    const draf = await page.evaluate((t) => JSON.parse(localStorage.getItem(`ujian.draf.${t}.numerik`)), token);
+    assert.deepEqual(draf.jawaban.cn1, { pilih: 1 });
+    await ctx.setOffline(false);
+    await tungguSampai(async () => !(await page.locator("#bilah-luring").isVisible()), "notice removed after a successful sync");
+    assert.equal(await page.locator(".soal-area").isVisible(), true);
+    await tekan(page, "Lanjut");
+    await kirim(page);
+    await judul(page, "Penalaran").waitFor();
+    assert.deepEqual((await jawabanDb(token)).cn1.jawaban, { pilih: 1 });
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("starting a section without a connection waits with the clock stopped and starts by itself", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await daftar(page);
+    await tekan(page, "Mulai ujian");
+    await judul(page, "Logika berhitung").waitFor();
+    const token = await tokenDari(page);
+    await ctx.setOffline(true);
+    await tekan(page, "Mulai bagian ini");
+    await page.getByText(TEKS_MULAI_MENUNGGU, { exact: true }).waitFor({ timeout: 10000 });
+    await new Promise((r) => setTimeout(r, 4000));
+    assert.equal(await sesiDb(token, "numerik"), undefined, "the section's clock has not started");
+    await ctx.setOffline(false);
+    await page.locator(".soal-area").waitFor({ timeout: 15000 });
+    const sisa = await detikTampil(page);
+    assert.ok(sisa >= 358, `the full time: ${sisa}`);
+    assert.ok(await salinanDari(page, token), "the opened section has a copy on the phone");
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+});
