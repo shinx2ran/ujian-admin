@@ -54,6 +54,14 @@ install). They rebuild the same database as `test:db`, so never run the two at t
 `web/sw.js` whenever any file in `web/` changes, so phones that opened the app before load the new files.
 The candidate link is `<address of the app>?k=KODE`.
 
+**Where it is served (since 21 Dec 2026).** Candidates get `https://rekrutmen-indohpl.web.app/?k=KODE`
+(Firebase Hosting site `rekrutmen-indohpl`). The `gh-pages` branch of this repository is still the built
+site (the files of `web/` with the real `config.js`) and GitHub Pages keeps serving it at the old address,
+which stays valid. To publish a new build to the Firebase address: push `gh-pages`, then put its full commit
+id in `ujian-situs/versi.txt` of the POS repository and push there; that repository's workflow
+`situs-rekrutmen.yml` publishes exactly that commit and compares every served file with it. (It runs there
+because Google accepts sign-ins from that repository only.)
+
 ## Deploying the database (Supabase)
 
 1. In the Supabase SQL editor, run `db/skema.sql`. Running it again later is safe: tables and their data are
