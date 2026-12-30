@@ -275,3 +275,12 @@ the phone behaves without a connection.
    (b) A copy's deadline is kept in the phone's clock as it was at the last server answer. A clock corrected
    afterwards, followed by a fully offline reload, can show more time than the server gives (never more than
    the section's full time); the server records the lateness of such a send (`telat_detik`).
+
+## Revision 6 (owner request: candidates must not see the questions by registering another phone number)
+
+1. **Invitation-only batches.** `gelombang.hanya_diundang` (default false) limits registration to the phones in
+   `ujian.undangan` (gelombang, hp_norm). No phone listed: nobody can register. Any other number gets
+   DATA_TIDAK_VALID with kolom `hp`, the answer for an invalid number, so the web app needs no change.
+2. Add a phone with `insert into ujian.undangan values ('KODE', ujian._hp_norm('0812 ...'))`. The numbers live
+   only in the database, never in this repository.
+3. **The trial batch stays closed while a real batch is open:** it hands out the same questions.

@@ -18,7 +18,18 @@ create table if not exists ujian.gelombang (
   kode text primary key check (kode ~ '^[A-Z0-9]{6,12}$'),
   nama text not null,
   aktif boolean not null default true,
-  dibuat_at timestamptz not null default now()
+  dibuat_at timestamptz not null default now(),
+  hanya_diundang boolean not null default false
+);
+
+-- Revision 6: a batch with `hanya_diundang` registers only the phones listed in ujian.undangan (none listed:
+-- nobody). Added here too for databases created before the column existed.
+alter table ujian.gelombang add column if not exists hanya_diundang boolean not null default false;
+
+create table if not exists ujian.undangan (
+  gelombang text not null references ujian.gelombang (kode),
+  hp_norm text not null check (hp_norm ~ '^[1-9][0-9]{8,12}$'),
+  primary key (gelombang, hp_norm)
 );
 
 -- A section of the test. Sections are taken strictly in `urut` order.
@@ -99,6 +110,7 @@ create table if not exists ujian.penilaian (
 );
 
 alter table ujian.gelombang enable row level security;
+alter table ujian.undangan enable row level security;
 alter table ujian.bagian enable row level security;
 alter table ujian.soal enable row level security;
 alter table ujian.peserta enable row level security;
@@ -413,6 +425,7 @@ set search_path = ''
 as $$
 declare
   v_kode text;
+  v_diundang boolean;
   v_d jsonb;
   v_nama text;
   v_hp text;
@@ -429,7 +442,7 @@ declare
   v_tahun_ini int := extract(year from (clock_timestamp() at time zone 'Asia/Jakarta'))::int;
   v_constraint text;
 begin
-  select g.kode into v_kode
+  select g.kode, g.hanya_diundang into v_kode, v_diundang
     from ujian.gelombang g
    where g.kode = upper(btrim(coalesce(p_kode, ''), E' \t\r\n'))
      and g.aktif;
@@ -451,6 +464,12 @@ begin
   end if;
   v_hp_norm := ujian._hp_norm(v_hp);
   if char_length(v_hp_norm) not between 9 and 13 then
+    return jsonb_build_object('ok', false, 'kode', 'DATA_TIDAK_VALID', 'kolom', 'hp');
+  end if;
+  -- Revision 6: an invitation-only batch. Same refusal as an invalid number.
+  if v_diundang and not exists (
+    select 1 from ujian.undangan u where u.gelombang = v_kode and u.hp_norm = v_hp_norm
+  ) then
     return jsonb_build_object('ok', false, 'kode', 'DATA_TIDAK_VALID', 'kolom', 'hp');
   end if;
 
