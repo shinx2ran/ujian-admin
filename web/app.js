@@ -650,8 +650,15 @@ function layarAturan() {
         el("li", {}, "Bagian yang sudah dikirim tidak bisa dibuka lagi. Anda tidak bisa kembali ke bagian sebelumnya."),
         el("li", {}, "Jangan menutup halaman ini selama ujian. Bila koneksi terputus, buka lagi tautan yang sama: jawaban Anda tersimpan."),
         el("li", {}, "Kerjakan sendiri, tanpa bantuan orang lain."),
+        el("li", {}, "Kalkulator boleh dipakai."),
         el("li", {}, "Bila waktu bagian habis, jawaban dikirim otomatis."),
       ),
+    ),
+    el(
+      "section",
+      { class: "kartu" },
+      el("h2", {}, "Setelah ujian ini"),
+      el("p", {}, "Ada tahap kedua: tes praktik Excel, 10 tugas dalam 35 menit. Tombolnya muncul setelah ujian ini selesai, dan boleh langsung dikerjakan."),
     ),
     tombol("Mulai ujian", () => jalankan(arahkan)),
   );
@@ -1374,6 +1381,11 @@ function layarWaktuLewat() {
 
 // 5. Finished ---------------------------------------------------------------------------------------------
 
+/** The Excel practice test is a separate page under ./excel/; the name is passed on so it need not be typed again. */
+function tautanExcel() {
+  return "excel/" + (s.nama ? "?n=" + encodeURIComponent(s.nama) : "");
+}
+
 function layarSelesai() {
   s.sesi = null;
   hapusSimpananPeserta(s.token);
@@ -1389,7 +1401,13 @@ function layarSelesai() {
         { class: "tebal" },
         "Jawaban Anda sudah kami terima. Panitia akan menghubungi Anda melalui WhatsApp untuk menyampaikan hasil seleksi.",
       ),
-      el("p", { class: "redup" }, "Anda boleh menutup halaman ini."),
+    ),
+    el(
+      "section",
+      { class: "kartu" },
+      el("h2", {}, "Tahap berikutnya: tes praktik Excel"),
+      el("p", {}, "Tes ini berisi 10 tugas dengan waktu 35 menit, bisa dikerjakan di HP ini. Waktu baru berjalan setelah Anda menekan tombol mulai di halaman tes."),
+      el("a", { class: "tombol", href: tautanExcel() }, "Buka tes praktik Excel"),
     ),
     tombol("Daftarkan peserta lain di HP ini", pesertaLain, "tombol kedua"),
   );

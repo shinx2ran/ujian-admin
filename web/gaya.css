@@ -218,6 +218,10 @@ textarea {
   cursor: pointer;
   touch-action: manipulation;
 }
+a.tombol {
+  text-decoration: none;
+  text-align: center;
+}
 .tombol:hover {
   background: var(--aksen-tua);
   border-color: var(--aksen-tua);
