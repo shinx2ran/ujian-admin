@@ -1,6 +1,6 @@
 // Service worker: keeps the app shell available (cache-first), never touches API calls.
 // Raise VERSI whenever any shell file changes (including config.js), so phones load the new files.
-const VERSI = "ujian-v8";
+const VERSI = "ujian-v9";
 // The Excel practice test (a page of its own under ./excel/): kept for a reload without network.
 const EXCEL = ["./excel/", "./excel/hyperformula.full.min.js"];
 const SHELL = [

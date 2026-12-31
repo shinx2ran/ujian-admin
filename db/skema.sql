@@ -32,6 +32,27 @@ create table if not exists ujian.undangan (
   primary key (gelombang, hp_norm)
 );
 
+-- Revision 7: who opened the link. An invitation may carry a short tag (`tanda`) that the owner puts in that
+-- candidate's link as `&u=TAG`, and a name for the owner's own reading. Both stay in the database only.
+alter table ujian.undangan add column if not exists tanda text check (tanda ~ '^[a-z0-9]{4,12}$');
+alter table ujian.undangan add column if not exists nama text check (char_length(nama) <= 80);
+create unique index if not exists undangan_gelombang_tanda_unik on ujian.undangan (gelombang, tanda);
+
+-- Revision 7: one row each time the app reports that the link was opened (`buka`) or that the candidate went
+-- on to the Excel practice test (`excel`). Written only by public.ujian_catat. Anybody can call that function
+-- with any tag, so a row is a hint for the owner, never proof of who it was.
+create table if not exists ujian.kunjungan (
+  id bigint generated always as identity primary key,
+  gelombang text not null references ujian.gelombang (kode),
+  kejadian text not null check (kejadian in ('buka', 'excel')),
+  tanda text not null default '' check (tanda ~ '^[a-z0-9]{0,12}$'),
+  saat timestamptz not null default now(),
+  klien_id uuid,
+  user_agent text not null default '' check (char_length(user_agent) <= 300),
+  layar text not null default '' check (char_length(layar) <= 20)
+);
+create index if not exists kunjungan_gelombang_saat on ujian.kunjungan (gelombang, saat);
+
 -- A section of the test. Sections are taken strictly in `urut` order.
 create table if not exists ujian.bagian (
   kode text primary key,
@@ -111,6 +132,7 @@ create table if not exists ujian.penilaian (
 
 alter table ujian.gelombang enable row level security;
 alter table ujian.undangan enable row level security;
+alter table ujian.kunjungan enable row level security;
 alter table ujian.bagian enable row level security;
 alter table ujian.soal enable row level security;
 alter table ujian.peserta enable row level security;
@@ -122,6 +144,7 @@ alter table ujian.penilaian enable row level security;
 -- Drop everything that is recreated below (views first, then functions)
 -- ---------------------------------------------------------------------------------------------------------
 
+drop view if exists ujian.v_kunjungan;
 drop view if exists ujian.v_belum_dinilai;
 drop view if exists ujian.v_hasil;
 
@@ -131,6 +154,7 @@ drop function if exists public.ujian_status(uuid);
 drop function if exists public.ujian_mulai_bagian(uuid, text);
 drop function if exists public.ujian_kirim_bagian(uuid, text, jsonb, int);
 drop function if exists public.ujian_selesai(uuid);
+drop function if exists public.ujian_catat(text, jsonb);
 drop function if exists ujian.atur_ulang_peserta(text, text);
 drop function if exists ujian._tuntas(uuid, timestamptz);
 drop function if exists ujian._hp_norm(text);
@@ -382,6 +406,23 @@ select p.id as peserta_id,
  where ujian._tuntas(p.id, now())
    and not exists (select 1 from ujian.penilaian pn where pn.peserta_id = p.id);
 
+-- Revision 7: the visits with what the owner knows about them: the invitation's name for a tagged link, and
+-- the registration made later from the same browser (klien_id), if any.
+create view ujian.v_kunjungan with (security_invoker = on) as
+select k.id,
+       k.gelombang,
+       k.saat,
+       k.kejadian,
+       k.tanda,
+       u.nama as nama_undangan,
+       p.nama as nama_peserta,
+       k.user_agent,
+       k.layar,
+       k.klien_id
+  from ujian.kunjungan k
+  left join ujian.undangan u on u.gelombang = k.gelombang and u.tanda = k.tanda and k.tanda <> ''
+  left join ujian.peserta p on p.gelombang = k.gelombang and p.klien_id = k.klien_id;
+
 -- ---------------------------------------------------------------------------------------------------------
 -- API (schema public, reachable by the browser). Every answer is jsonb; refusals are {ok:false, kode}.
 -- ---------------------------------------------------------------------------------------------------------
@@ -548,6 +589,80 @@ begin
   end;
 
   return jsonb_build_object('ok', true, 'token', v_token);
+end;
+$$;
+
+-- 2b. Revision 7: the app reports that the link was opened, or that the candidate went on to the Excel test.
+-- It always answers {ok:true}: it tells the caller nothing (not even whether the code or the tag exists), and
+-- a report that does not fit is dropped without an error. Bounds against flooding: at most 2000 rows per
+-- batch, and a repeat of the same report from the same browser within a minute is not stored.
+create function public.ujian_catat(p_kode text, p_data jsonb)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_kode text;
+  v_d jsonb;
+  v_kejadian text;
+  v_tanda text;
+  v_klien_teks text;
+  v_klien uuid;
+  v_ua text;
+  v_layar text;
+  v_now timestamptz := clock_timestamp();
+begin
+  select g.kode into v_kode
+    from ujian.gelombang g
+   where g.kode = upper(btrim(coalesce(p_kode, ''), E' \t\r\n'))
+     and g.aktif;
+  if not found then
+    return jsonb_build_object('ok', true);
+  end if;
+
+  v_d := case when jsonb_typeof(p_data) = 'object' then p_data else '{}'::jsonb end;
+
+  v_kejadian := ujian._teks(v_d -> 'kejadian');
+  if v_kejadian is null or v_kejadian not in ('buka', 'excel') then
+    return jsonb_build_object('ok', true);
+  end if;
+
+  v_tanda := lower(coalesce(ujian._teks(v_d -> 'tanda'), ''));
+  if v_tanda !~ '^[a-z0-9]{4,12}$' then
+    v_tanda := '';
+  end if;
+
+  v_klien_teks := ujian._teks(v_d -> 'klien_id');
+  if v_klien_teks ~ '^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$' then
+    v_klien := v_klien_teks::uuid;
+  end if;
+
+  v_ua := coalesce(left(ujian._teks(v_d -> 'user_agent'), 300), '');
+  v_layar := coalesce(ujian._teks(v_d -> 'layar'), '');
+  if v_layar !~ '^[0-9]{2,5}x[0-9]{2,5}(@[0-9]{1,2}(\.[0-9]{1,2})?)?$' then
+    v_layar := '';
+  end if;
+
+  -- One at a time per batch, so two calls at once cannot both pass the bounds below.
+  perform pg_advisory_xact_lock(hashtextextended('ujian.kunjungan:' || v_kode, 0));
+
+  if (select count(*) from ujian.kunjungan k where k.gelombang = v_kode) >= 2000 then
+    return jsonb_build_object('ok', true);
+  end if;
+  if exists (
+    select 1 from ujian.kunjungan k
+     where k.gelombang = v_kode and k.kejadian = v_kejadian and k.tanda = v_tanda
+       and k.klien_id is not distinct from v_klien
+       and k.user_agent = v_ua
+       and k.saat > v_now - interval '60 seconds'
+  ) then
+    return jsonb_build_object('ok', true);
+  end if;
+
+  insert into ujian.kunjungan (gelombang, kejadian, tanda, saat, klien_id, user_agent, layar)
+  values (v_kode, v_kejadian, v_tanda, v_now, v_klien, v_ua, v_layar);
+  return jsonb_build_object('ok', true);
 end;
 $$;
 
@@ -799,6 +914,7 @@ revoke all on function public.ujian_status(uuid) from public, anon, authenticate
 revoke all on function public.ujian_mulai_bagian(uuid, text) from public, anon, authenticated;
 revoke all on function public.ujian_kirim_bagian(uuid, text, jsonb, int) from public, anon, authenticated;
 revoke all on function public.ujian_selesai(uuid) from public, anon, authenticated;
+revoke all on function public.ujian_catat(text, jsonb) from public, anon, authenticated;
 
 grant execute on function public.ujian_info(text) to anon, authenticated;
 grant execute on function public.ujian_daftar(text, jsonb) to anon, authenticated;
@@ -806,6 +922,7 @@ grant execute on function public.ujian_status(uuid) to anon, authenticated;
 grant execute on function public.ujian_mulai_bagian(uuid, text) to anon, authenticated;
 grant execute on function public.ujian_kirim_bagian(uuid, text, jsonb, int) to anon, authenticated;
 grant execute on function public.ujian_selesai(uuid) to anon, authenticated;
+grant execute on function public.ujian_catat(text, jsonb) to anon, authenticated;
 
 -- The grader (service role) reads everything and writes only the penilaian table; it may also remove a
 -- candidate through ujian.atur_ulang_peserta (security invoker, so it needs delete on peserta; the rows of
