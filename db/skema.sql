@@ -660,7 +660,7 @@ begin
   perform pg_advisory_xact_lock(hashtextextended('ujian.kunjungan:' || v_kode, 0));
 
   if (select count(*) from ujian.kunjungan k where k.gelombang = v_kode and k.tanda = v_tanda)
-     >= case when v_tanda = '' then 2000 else 200 end then
+     >= (case when v_tanda = '' then 2000 else 200 end) then
     return jsonb_build_object('ok', true);
   end if;
   if exists (

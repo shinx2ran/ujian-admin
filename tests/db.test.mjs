@@ -1313,6 +1313,13 @@ describe("revision 7: visit log", () => {
       `select kejadian, tanda, klien_id::text as klien_id, user_agent, layar, saat from ujian.kunjungan
         where gelombang = $1 order by id`, [gelombang])).rows;
   const jumlah = async () => (await pool.query("select count(*)::int as n from ujian.kunjungan")).rows[0].n;
+  let nomorUndangan = 0;
+  /** An invitation that carries `tanda` (only such a tag is stored by ujian_catat). */
+  const undangTanda = async (tanda, gelombang = "UJILIHAT") => {
+    nomorUndangan += 1;
+    await pool.query("insert into ujian.undangan (gelombang, hp_norm, tanda) values ($1, $2, $3)",
+      [gelombang, `8128${String(nomorUndangan).padStart(7, "0")}`, tanda]);
+  };
   const bersihkan = async () => {
     for (const t of ["kunjungan", "undangan", "peserta"]) {
       await pool.query(`delete from ujian.${t} where gelombang = any($1)`, [BATCH]);
@@ -1330,6 +1337,8 @@ describe("revision 7: visit log", () => {
   });
 
   test("a fitting report is stored with every field", async () => {
+    await undangTanda("ab12");
+    await undangTanda("ab12cd");
     const sebelum = Date.now();
     assert.deepEqual(await catat(laporan({ tanda: "AB12cd", user_agent: "u".repeat(400) }), " ujilihat "), { ok: true });
     assert.deepEqual(await catat(laporan({ kejadian: "excel", layar: "1366x768@1.25" })), { ok: true });
@@ -1373,6 +1382,7 @@ describe("revision 7: visit log", () => {
       [{ tanda: "x'); drop table ujian.kunjungan; --" }, "tanda", ""],
       [{ tanda: 1234 }, "tanda", ""],
       [{ tanda: undefined }, "tanda", ""],
+      [{ tanda: "zz99" }, "tanda", ""], // well formed, but no invitation carries it
       [{ layar: "360x740@3" }, "layar", "360x740@3"],
       [{ layar: "360x740" }, "layar", "360x740"],
       [{ layar: "abc" }, "layar", ""],
@@ -1386,6 +1396,7 @@ describe("revision 7: visit log", () => {
     ];
     for (const [lebih, kolom, harapan] of kasus) {
       await bersihkan();
+      await undangTanda("ab12");
       const label = JSON.stringify(lebih) ?? kolom;
       assert.deepEqual(await catat(laporan(lebih)), { ok: true }, label);
       const r = await baris();
@@ -1394,7 +1405,19 @@ describe("revision 7: visit log", () => {
     }
   });
 
+  test("a tag is stored only when an invitation of that batch carries it", async () => {
+    await undangTanda("ab12", "UJIPENUH");
+    assert.deepEqual(await catat(laporan({ tanda: "ab12" })), { ok: true }); // invited, but in another batch
+    assert.deepEqual(await catat(laporan({ tanda: "zz99", kejadian: "excel" })), { ok: true });
+    assert.deepEqual(await catat(laporan({ tanda: "AB12" }), "UJIPENUH"), { ok: true });
+    assert.deepEqual((await baris()).map((x) => [x.kejadian, x.tanda]), [["buka", ""], ["excel", ""]]);
+    assert.deepEqual((await baris("UJIPENUH")).map((x) => x.tanda), ["ab12"]);
+  });
+
   test("the same report from the same browser is stored once within 60 s, again after that", async () => {
+    await undangTanda("ab12");
+    await undangTanda("cd34");
+    await undangTanda("ab12", "UJIPENUH");
     await catat(laporan());
     await catat(laporan());
     await catat(laporan({ layar: "400x800" })); // the screen size does not make it another report
@@ -1416,19 +1439,68 @@ describe("revision 7: visit log", () => {
     assert.equal((await baris()).length, n + 1);
   });
 
-  test("at most 2000 rows per batch; another batch is not affected", async () => {
-    const isi = (banyak) => pool.query(
-      `insert into ujian.kunjungan (gelombang, kejadian, saat)
-       select 'UJIPENUH', 'buka', now() - interval '1 day' from generate_series(1, $1::int)`, [banyak]);
-    const hitung = async () =>
-      (await pool.query("select count(*)::int as n from ujian.kunjungan where gelombang = 'UJIPENUH'")).rows[0].n;
-    await isi(1999);
+  const isiPenuh = (banyak, tanda) => pool.query(
+    `insert into ujian.kunjungan (gelombang, kejadian, tanda, saat)
+     select 'UJIPENUH', 'buka', $2, now() - interval '1 day' from generate_series(1, $1::int)`, [banyak, tanda]);
+  const hitungTanda = async (tanda, gelombang = "UJIPENUH") =>
+    (await pool.query("select count(*)::int as n from ujian.kunjungan where gelombang = $1 and tanda = $2",
+      [gelombang, tanda])).rows[0].n;
+
+  test("untagged reports share 2000 rows per batch; a tagged report is still stored then", async () => {
+    await undangTanda("ab12", "UJIPENUH");
+    await isiPenuh(1999, "");
+    assert.deepEqual(await catat(laporan({ tanda: "" }), "UJIPENUH"), { ok: true });
+    assert.equal(await hitungTanda(""), 2000, "the 2000th row is stored");
+    assert.deepEqual(await catat(laporan({ tanda: "", kejadian: "excel" }), "UJIPENUH"), { ok: true });
+    assert.deepEqual(await catat(laporan({ tanda: "zz99" }), "UJIPENUH"), { ok: true }); // uninvited: untagged
+    assert.equal(await hitungTanda(""), 2000, "nothing above 2000");
     assert.deepEqual(await catat(laporan(), "UJIPENUH"), { ok: true });
-    assert.equal(await hitung(), 2000, "the 2000th row is stored");
+    assert.equal(await hitungTanda("ab12"), 1);
+    assert.deepEqual(await catat(laporan({ tanda: "" })), { ok: true });
+    assert.equal(await hitungTanda("", "UJILIHAT"), 1, "another batch is not affected");
+  });
+
+  test("each invitation's tag has 200 rows of its own", async () => {
+    await undangTanda("ab12", "UJIPENUH");
+    await undangTanda("cd34", "UJIPENUH");
+    await undangTanda("ab12");
+    await isiPenuh(199, "ab12");
+    assert.deepEqual(await catat(laporan(), "UJIPENUH"), { ok: true });
+    assert.equal(await hitungTanda("ab12"), 200, "the 200th row is stored");
     assert.deepEqual(await catat(laporan({ kejadian: "excel" }), "UJIPENUH"), { ok: true });
-    assert.equal(await hitung(), 2000, "nothing above 2000");
-    assert.deepEqual(await catat(laporan()), { ok: true });
-    assert.equal((await baris()).length, 1);
+    assert.equal(await hitungTanda("ab12"), 200, "nothing above 200");
+    await catat(laporan({ tanda: "cd34" }), "UJIPENUH");
+    await catat(laporan({ tanda: "" }), "UJIPENUH");
+    await catat(laporan());
+    assert.deepEqual([await hitungTanda("cd34"), await hitungTanda(""), await hitungTanda("ab12", "UJILIHAT")], [1, 1, 1]);
+  });
+
+  test("a report that cannot be stored (read-only transaction) gets the same answer and stores nothing", async () => {
+    const c = await pool.connect();
+    try {
+      await c.query("begin read only");
+      await c.query("set local role anon");
+      const r = await c.query("select public.ujian_catat('UJILIHAT', $1::jsonb) as r", [JSON.stringify(laporan())]);
+      assert.deepEqual(r.rows[0].r, { ok: true });
+      await c.query("commit");
+    } finally {
+      await c.query("rollback").catch(() => {});
+      c.release();
+    }
+    assert.deepEqual(await baris(), []);
+  });
+
+  test("deleting a batch removes its visits", async () => {
+    await pool.query("insert into ujian.gelombang (kode, nama, aktif) values ('UJIHAPUS', 'Gelombang contoh dihapus', true)");
+    try {
+      await catat(laporan(), "UJIHAPUS");
+      assert.equal((await baris("UJIHAPUS")).length, 1);
+      await pool.query("delete from ujian.gelombang where kode = 'UJIHAPUS'");
+      assert.deepEqual(await baris("UJIHAPUS"), []);
+    } finally {
+      await pool.query("delete from ujian.kunjungan where gelombang = 'UJIHAPUS'");
+      await pool.query("delete from ujian.gelombang where kode = 'UJIHAPUS'");
+    }
   });
 
   test("anon and authenticated cannot touch the log, the view or the tags; service_role reads both", async () => {
@@ -1470,7 +1542,7 @@ describe("revision 7: visit log", () => {
     assert.deepEqual(await lihat(), [
       { tanda: "ab12", nama_undangan: "Undangan Contoh", nama_peserta: null, klien_id: KLIEN },
       { tanda: "", nama_undangan: null, nama_peserta: null, klien_id: lain },
-      { tanda: "zz99", nama_undangan: null, nama_peserta: null, klien_id: null },
+      { tanda: "", nama_undangan: null, nama_peserta: null, klien_id: null }, // zz99: nobody's tag
     ]);
 
     // A registration from the same browser, made afterwards; one without a browser id matches no visit.
@@ -1487,6 +1559,10 @@ describe("revision 7: visit log", () => {
     await daftar({ nama: "Peserta Nomor Dua", klien_id: KLIEN }, "UJILIHAT");
     const r = await lihat();
     assert.equal(r.length, 1, `one visit, ${r.length} rows: ${JSON.stringify(r)}`);
+    assert.equal(r[0].nama_peserta, "Peserta Nomor Satu", "the first to register from that browser");
+    // "First" is by registration time, not by the order the rows happen to be read in.
+    await pool.query("update ujian.peserta set daftar_at = daftar_at - interval '1 hour' where nama = 'Peserta Nomor Dua'");
+    assert.deepEqual((await lihat()).map((x) => x.nama_peserta), ["Peserta Nomor Dua"]);
   });
 
   test("a tag is unique within a batch; invitations without a tag are not limited", async () => {

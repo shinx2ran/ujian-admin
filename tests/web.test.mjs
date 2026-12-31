@@ -1892,6 +1892,31 @@ describe("revision 7: visit log", () => {
       `select kejadian, tanda, klien_id::text as klien, user_agent, layar, gelombang from ujian.kunjungan
         where klien_id = $1 order by id`, [klien])).rows;
 
+  // Only a tag that an invitation of the batch carries is stored.
+  const TANDA = ["ab12", "ef56", "gh78", "cd34", "aaaa11", "bbbb22"];
+  before(async () => {
+    for (const [i, t] of TANDA.entries()) {
+      await pool.query("insert into ujian.undangan (gelombang, hp_norm, tanda) values ('UJICOBA', $1, $2)",
+        [`8128000000${i}`, t]);
+    }
+  });
+  after(async () => {
+    await pool.query("delete from ujian.undangan where gelombang = 'UJICOBA' and tanda = any($1)", [TANDA]);
+  });
+
+  /** Registers through the personal link of `tanda`, finishes the test, and stops on the finished screen. */
+  async function sampaiSelesai(page, tanda, data) {
+    await page.goto(`${dasar}/?k=UJICOBA&u=${tanda}`);
+    await judul(page, "Data diri").waitFor();
+    await tungguKunjungan(page, 1);
+    await isiData(page, data);
+    await tekan(page, "Daftar");
+    await judul(page, "Sebelum mulai").waitFor();
+    await selesaikanLewatApi(await tokenDari(page));
+    await page.reload();
+    await judul(page, "Terima kasih").waitFor();
+  }
+
   /** The rows of this phone's browser id, once there are `n` of them (the app does not wait for the report). */
   async function tungguKunjungan(page, n) {
     const klien = await tungguSampai(() => simpanan(page, "ujian.klien"), "browser id");
@@ -2015,6 +2040,101 @@ describe("revision 7: visit log", () => {
     const baru = await tungguKunjungan(page, 1);
     assert.deepEqual(baru.map((x) => [x.kejadian, x.tanda]), [["buka", ""]]);
     assert.notEqual(baru[0].klien, lama[0].klien);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("another tab that pressed \"Daftarkan peserta lain\" leaves this tab without the earlier browser id", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    const dua = await ctx.newPage();
+    dua.on("pageerror", (e) => galat.push(String(e)));
+    await dua.goto(`${dasar}/?k=UJICOBA`);
+    await judul(dua, "Data diri").waitFor();
+    await tungguKunjungan(dua, 1); // the second tab has read (or made) the browser id
+
+    const hp = await daftar(page, { nama: "Peserta Tab Satu" });
+    await selesaikanLewatApi(await tokenDari(page));
+    await page.reload();
+    await judul(page, "Terima kasih").waitFor();
+    await tekan(page, "Daftarkan peserta lain di HP ini");
+    await judul(page, "Ujian Seleksi Admin").waitFor();
+
+    await isiData(dua, { nama: "Peserta Tab Dua", hp });
+    await tekan(dua, "Daftar");
+    const hasil = await tungguSampai(async () => {
+      if (await dua.locator(".kotak-galat:visible").filter({ hasText: PESAN_SUDAH_TERDAFTAR }).count()) return "ditolak";
+      for (const j of ["Terima kasih", "Sebelum mulai"]) if (await judul(dua, j).isVisible()) return j;
+      return null;
+    }, "answer to the second tab");
+    assert.equal(hasil, "ditolak", "the second tab must not get person one's test");
+    assert.equal(await tokenDari(dua), null);
+
+    const hp2 = await isiData(dua, { nama: "Peserta Tab Dua" });
+    await tekan(dua, "Daftar");
+    await judul(dua, "Sebelum mulai").waitFor();
+    const r = await pool.query("select klien_id::text as klien from ujian.peserta where hp_norm = any($1) order by daftar_at",
+      [[hp.slice(1), hp2.slice(1)]]);
+    assert.equal(r.rowCount, 2);
+    assert.notEqual(r.rows[0].klien, r.rows[1].klien);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("another person's link does not replace the registered candidate's tag (Excel button)", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await sampaiSelesai(page, "aaaa11");
+    await page.goto(`${dasar}/?k=UJICOBA&u=bbbb22`);
+    await judul(page, "Terima kasih").waitFor();
+    await page.getByRole("link", { name: "Buka tes praktik Excel" }).click();
+    await page.waitForURL(/\/excel\/\?p=/);
+    const r = await tungguKunjungan(page, 2);
+    assert.deepEqual(r.map((x) => [x.kejadian, x.tanda]), [["buka", "aaaa11"], ["excel", "aaaa11"]]);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("another person's link waits and tags the next person registered on the phone", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await sampaiSelesai(page, "aaaa11");
+    const klienA = await simpanan(page, "ujian.klien");
+    await page.goto(`${dasar}/?k=UJICOBA&u=bbbb22`);
+    await judul(page, "Terima kasih").waitFor();
+    await tekan(page, "Daftarkan peserta lain di HP ini");
+    await tekan(page, "Lanjut");
+    await judul(page, "Data diri").waitFor();
+    const r = await tungguKunjungan(page, 1);
+    assert.deepEqual(r.map((x) => [x.kejadian, x.tanda]), [["buka", "bbbb22"]]);
+    assert.notEqual(r[0].klien, klienA);
+    await isiData(page, { nama: "Peserta Tautan Kedua" });
+    await tekan(page, "Daftar");
+    await judul(page, "Sebelum mulai").waitFor();
+    const v = await pool.query("select tanda, nama_peserta from ujian.v_kunjungan where klien_id = $1", [r[0].klien]);
+    assert.deepEqual(v.rows, [{ tanda: "bbbb22", nama_peserta: "Peserta Tautan Kedua" }]);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("reopening the candidate's own link gives the next person no tag", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await sampaiSelesai(page, "aaaa11");
+    await page.goto(`${dasar}/?k=UJICOBA&u=aaaa11`);
+    await judul(page, "Terima kasih").waitFor();
+    await tekan(page, "Daftarkan peserta lain di HP ini");
+    await tekan(page, "Lanjut");
+    await judul(page, "Data diri").waitFor();
+    const r = await tungguKunjungan(page, 1);
+    assert.deepEqual(r.map((x) => [x.kejadian, x.tanda]), [["buka", ""]]);
+    assert.equal(await simpanan(page, "ujian.tanda"), null);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("a middle-button click on the Excel button writes an 'excel' row", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await sampaiSelesai(page, "ef56");
+    await page.getByRole("link", { name: "Buka tes praktik Excel" }).click({ button: "middle" });
+    const r = await tungguKunjungan(page, 2);
+    assert.deepEqual(r.map((x) => [x.kejadian, x.tanda]), [["buka", "ef56"], ["excel", "ef56"]]);
     assert.deepEqual(galat, []);
     await ctx.close();
   });
