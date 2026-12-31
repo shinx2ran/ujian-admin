@@ -24,7 +24,7 @@ const AKAR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const URL_DB = urlPg();
 const URUTAN = ["numerik", "penalaran", "teliti", "arsip", "sikap", "tulis"];
 const DETIK = { numerik: 360, penalaran: 240, teliti: 60, arsip: 240, sikap: 120, tulis: 180 };
-const TABEL = ["gelombang", "bagian", "soal", "peserta", "sesi_bagian", "jawaban", "penilaian"];
+const TABEL = ["gelombang", "undangan", "bagian", "soal", "peserta", "sesi_bagian", "jawaban", "penilaian"];
 const VIEW = ["v_hasil", "v_belum_dinilai"];
 const API = ["ujian_daftar", "ujian_info", "ujian_kirim_bagian", "ujian_mulai_bagian", "ujian_selesai", "ujian_status"];
 const KATA_RAHASIA = ["kunci", "skor", "rubrik", "poin"];
@@ -541,6 +541,29 @@ describe("ujian_daftar", () => {
       const r = await api("ujian_daftar", { p_kode: "UJICOBA", p_data });
       assert.deepEqual(r, { ok: false, kode: "DATA_TIDAK_VALID", kolom: "nama" }, JSON.stringify(p_data));
     }
+  });
+
+  test("revision 6: an invitation-only batch registers only the listed phones, in any spelling", async () => {
+    await pool.query("insert into ujian.gelombang (kode, nama, hanya_diundang) values ('UJIUNDANG', 'Undangan', true)");
+    const kirimData = (hp, lebih = {}) => api("ujian_daftar", { p_kode: "UJIUNDANG", p_data: dataPeserta({ hp, ...lebih }) });
+    const tolakHp = { ok: false, kode: "DATA_TIDAK_VALID", kolom: "hp" };
+    // Nobody is listed yet: nobody gets in.
+    assert.deepEqual(await kirimData("0812 3477 0001"), tolakHp);
+    await pool.query("insert into ujian.undangan select 'UJIUNDANG', ujian._hp_norm(x) from unnest($1::text[]) x",
+      [["0812 3477 0001", "+62 812-3477-0002"]]);
+    // Listed for another batch only: does not count here.
+    await pool.query("insert into ujian.undangan values ('UJICOBA', ujian._hp_norm('0812 3477 0003'))");
+    for (const hp of ["0812 3477 0003", "0812 3477 0009", "0812 3477 00011"]) assert.deepEqual(await kirimData(hp), tolakHp, hp);
+    const klien_id = crypto.randomUUID();
+    const r = await kirimData("+62 (0)812 3477 0001", { klien_id });
+    assert.equal(r.ok, true);
+    assert.deepEqual(await kirimData("0812 3477 0001", { klien_id }), r); // a lost answer can still be retried
+    assert.deepEqual(await kirimData("0812 3477 0001"), ditolak("SUDAH_TERDAFTAR"));
+    assert.equal((await kirimData("62812 3477 0002")).ok, true);
+    const n = await pool.query("select count(*)::int n from ujian.peserta where gelombang = 'UJIUNDANG'");
+    assert.equal(n.rows[0].n, 2);
+    // An ordinary batch is not limited, even with a list.
+    await daftar({ hp: "0812 3477 0010" });
   });
 
   test("a wrong or closed code is refused before the data is checked", async () => {
