@@ -229,7 +229,7 @@ function pesanKolom(kolom) {
     case "nama":
       return "Tulis nama lengkap Anda (3 sampai 80 huruf).";
     case "hp":
-      return "Nomor HP tidak valid. Tulis nomor aktif, contoh 0812 3456 7890.";
+      return "Nomor HP tidak valid atau tidak terdaftar. Pakai nomor WhatsApp yang menerima tautan ujian, contoh 0812 3456 7890.";
     case "sekolah":
       return "Tulis nama sekolah Anda (3 sampai 100 huruf).";
     case "jurusan":
@@ -1383,7 +1383,24 @@ function layarWaktuLewat() {
 
 /** The Excel practice test is a separate page under ./excel/; the name is passed on so it need not be typed again. */
 function tautanExcel() {
-  return "excel/" + (s.nama ? "?n=" + encodeURIComponent(s.nama) : "");
+  const q = new URLSearchParams();
+  if (s.token) q.set("p", kodePeserta(s.token));
+  if (s.nama) q.set("n", s.nama);
+  const t = q.toString();
+  return "excel/" + (t ? "?" + t : "");
+}
+
+/**
+ * A short id of this candidate for the Excel page, so two candidates on one phone get separate work there.
+ * A hash, never the token itself: the token is the candidate's key to the exam.
+ */
+function kodePeserta(token) {
+  let h = 2166136261;
+  for (const c of String(token)) {
+    h ^= c.charCodeAt(0);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16).padStart(8, "0");
 }
 
 function layarSelesai() {
@@ -1406,7 +1423,9 @@ function layarSelesai() {
       "section",
       { class: "kartu" },
       el("h2", {}, "Tahap berikutnya: tes praktik Excel"),
-      el("p", {}, "Tes ini berisi 10 tugas dengan waktu 35 menit, bisa dikerjakan di HP ini. Waktu baru berjalan setelah Anda menekan tombol mulai di halaman tes."),
+      // No digits on this screen (the tests read any digit here as a score).
+      el("p", {}, "Tes ini dikerjakan di HP ini, di browser yang sama. Aturan dan lamanya dijelaskan di halaman tes. Waktu baru berjalan setelah Anda menekan tombol mulai di sana."),
+      el("p", { class: "tebal" }, "Di akhir tes muncul kode: kirim kode itu ke panitia melalui WhatsApp."),
       el("a", { class: "tombol", href: tautanExcel() }, "Buka tes praktik Excel"),
     ),
     tombol("Daftarkan peserta lain di HP ini", pesertaLain, "tombol kedua"),
@@ -1492,9 +1511,20 @@ for (const jenis of ["copy", "cut", "contextmenu", "selectstart", "dragstart"]) 
   });
 }
 
+let sudahMuatUlang = false;
+
 function daftarkanSw() {
   try {
     if ("serviceWorker" in navigator && window.isSecureContext) {
+      // A phone that opened an older build runs that build's cached files on this visit. When the new
+      // worker takes over, load the new files at once, but only before registration: never during a test.
+      const lama = !!navigator.serviceWorker.controller;
+      navigator.serviceWorker.addEventListener("controllerchange", () => {
+        if (lama && !s.token && !sudahMuatUlang) {
+          sudahMuatUlang = true;
+          location.reload();
+        }
+      });
       navigator.serviceWorker.register("sw.js").catch(() => {});
     }
   } catch {
