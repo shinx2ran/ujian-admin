@@ -14,7 +14,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { after, before, describe, test } from "node:test";
+import { after, before, beforeEach, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { buatSeed } from "../tools/buat-seed.mjs";
 import { muatPg, urlPg } from "../tools/lib/pg.mjs";
@@ -24,9 +24,9 @@ const AKAR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const URL_DB = urlPg();
 const URUTAN = ["numerik", "penalaran", "teliti", "arsip", "sikap", "tulis"];
 const DETIK = { numerik: 360, penalaran: 240, teliti: 60, arsip: 240, sikap: 120, tulis: 180 };
-const TABEL = ["gelombang", "undangan", "bagian", "soal", "peserta", "sesi_bagian", "jawaban", "penilaian"];
-const VIEW = ["v_hasil", "v_belum_dinilai"];
-const API = ["ujian_daftar", "ujian_info", "ujian_kirim_bagian", "ujian_mulai_bagian", "ujian_selesai", "ujian_status"];
+const TABEL = ["gelombang", "undangan", "kunjungan", "bagian", "soal", "peserta", "sesi_bagian", "jawaban", "penilaian"];
+const VIEW = ["v_hasil", "v_belum_dinilai", "v_kunjungan"];
+const API = ["ujian_catat", "ujian_daftar", "ujian_info", "ujian_kirim_bagian", "ujian_mulai_bagian", "ujian_selesai", "ujian_status"];
 const KATA_RAHASIA = ["kunci", "skor", "rubrik", "poin"];
 const TAHUN_INI = new Date(Date.now() + 7 * 3600 * 1000).getUTCFullYear(); // WIB
 
@@ -326,7 +326,7 @@ describe("hak akses", () => {
     });
   }
 
-  test("the only functions in public that anon can execute and that touch ujian are the six API functions", async () => {
+  test("the only functions in public that anon can execute and that touch ujian are the seven API functions", async () => {
     const r = await pool.query(
       `select p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace
         where n.nspname = 'public' and p.prosrc ilike '%ujian.%' and has_function_privilege('anon', p.oid, 'execute')
@@ -1294,6 +1294,229 @@ describe("revision 2: skema.sql applied again over existing data", () => {
       await admin.query(`drop database if exists "${namaLama}" with (force)`);
       await admin.end();
     }
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------
+// Revision 7: the visit log (public.ujian_catat, ujian.kunjungan, ujian.v_kunjungan)
+// ---------------------------------------------------------------------------------------------------------
+
+describe("revision 7: visit log", () => {
+  const BATCH = ["UJILIHAT", "UJIPENUH"];
+  const UA = "Mozilla/5.0 (Linux; Android 13; HP Contoh) uji";
+  const KLIEN = "1b4e28ba-2fa1-4d3b-a3f5-ef19a5c1b0aa";
+
+  const catat = (p_data, p_kode = "UJILIHAT") => api("ujian_catat", { p_kode, p_data });
+  const laporan = (lebih = {}) => ({ kejadian: "buka", tanda: "ab12", klien_id: KLIEN, user_agent: UA, layar: "360x740@3", ...lebih });
+  const baris = async (gelombang = "UJILIHAT") =>
+    (await pool.query(
+      `select kejadian, tanda, klien_id::text as klien_id, user_agent, layar, saat from ujian.kunjungan
+        where gelombang = $1 order by id`, [gelombang])).rows;
+  const jumlah = async () => (await pool.query("select count(*)::int as n from ujian.kunjungan")).rows[0].n;
+  const bersihkan = async () => {
+    for (const t of ["kunjungan", "undangan", "peserta"]) {
+      await pool.query(`delete from ujian.${t} where gelombang = any($1)`, [BATCH]);
+    }
+  };
+
+  before(async () => {
+    await pool.query(`insert into ujian.gelombang (kode, nama, aktif) values
+      ('UJILIHAT', 'Gelombang contoh kunjungan', true), ('UJIPENUH', 'Gelombang contoh penuh', true)`);
+  });
+  beforeEach(bersihkan);
+  after(async () => {
+    await bersihkan();
+    await pool.query("delete from ujian.gelombang where kode = any($1)", [BATCH]);
+  });
+
+  test("a fitting report is stored with every field", async () => {
+    const sebelum = Date.now();
+    assert.deepEqual(await catat(laporan({ tanda: "AB12cd", user_agent: "u".repeat(400) }), " ujilihat "), { ok: true });
+    assert.deepEqual(await catat(laporan({ kejadian: "excel", layar: "1366x768@1.25" })), { ok: true });
+    const r = await baris();
+    assert.deepEqual(r.map(({ saat, ...x }) => x), [
+      { kejadian: "buka", tanda: "ab12cd", klien_id: KLIEN, user_agent: "u".repeat(300), layar: "360x740@3" },
+      { kejadian: "excel", tanda: "ab12", klien_id: KLIEN, user_agent: UA, layar: "1366x768@1.25" },
+    ]);
+    for (const x of r) assert.ok(Math.abs(x.saat.getTime() - sebelum) < 30000, String(x.saat));
+  });
+
+  test("the answer is exactly {ok:true} whatever is sent, and a refused report writes nothing", async () => {
+    assert.deepEqual(await catat(laporan()), { ok: true });
+    const n = await jumlah();
+    const ditolakDiam = [
+      ["unknown code", "SALAH123", laporan({ tanda: "zz99" })],
+      ["closed batch", "UJITUTUP", laporan()],
+      ["other kejadian", "UJILIHAT", laporan({ kejadian: "hapus" })],
+      ["upper-case kejadian", "UJILIHAT", laporan({ kejadian: "BUKA" })],
+      ["kejadian missing", "UJILIHAT", { tanda: "ab12" }],
+      ["kejadian not text", "UJILIHAT", laporan({ kejadian: ["buka"] })],
+      ["p_data a string", "UJILIHAT", "buka"],
+      ["p_data an array", "UJILIHAT", [laporan()]],
+      ["p_data a number", "UJILIHAT", 7],
+      ["p_data null", "UJILIHAT", null],
+      ["code null", null, laporan({ tanda: "zz99" })],
+      ["both null", null, null],
+    ];
+    for (const [label, p_kode, p_data] of ditolakDiam) {
+      assert.deepEqual(await api("ujian_catat", { p_kode, p_data }), { ok: true }, label);
+      assert.equal(await jumlah(), n, label);
+    }
+  });
+
+  test("a tag, id or screen size that does not fit is stored empty while the row is still written", async () => {
+    const kasus = [
+      [{ tanda: "AB12" }, "tanda", "ab12"], // upper case is folded, not refused
+      [{ tanda: "abc" }, "tanda", ""],
+      [{ tanda: "a".repeat(13) }, "tanda", ""],
+      [{ tanda: "ab'12" }, "tanda", ""],
+      [{ tanda: "x'); drop table ujian.kunjungan; --" }, "tanda", ""],
+      [{ tanda: 1234 }, "tanda", ""],
+      [{ tanda: undefined }, "tanda", ""],
+      [{ layar: "360x740@3" }, "layar", "360x740@3"],
+      [{ layar: "360x740" }, "layar", "360x740"],
+      [{ layar: "abc" }, "layar", ""],
+      [{ layar: "9".repeat(30) }, "layar", ""],
+      [{ layar: undefined }, "layar", ""],
+      [{ klien_id: "bukan-uuid" }, "klien_id", null],
+      [{ klien_id: `${KLIEN}0` }, "klien_id", null],
+      [{ klien_id: undefined }, "klien_id", null],
+      [{ user_agent: undefined }, "user_agent", ""],
+      [{ user_agent: { a: 1 } }, "user_agent", ""],
+    ];
+    for (const [lebih, kolom, harapan] of kasus) {
+      await bersihkan();
+      const label = JSON.stringify(lebih) ?? kolom;
+      assert.deepEqual(await catat(laporan(lebih)), { ok: true }, label);
+      const r = await baris();
+      assert.equal(r.length, 1, `${label} ${kolom}`);
+      assert.equal(r[0][kolom], harapan, `${label} ${kolom}`);
+    }
+  });
+
+  test("the same report from the same browser is stored once within 60 s, again after that", async () => {
+    await catat(laporan());
+    await catat(laporan());
+    await catat(laporan({ layar: "400x800" })); // the screen size does not make it another report
+    assert.equal((await baris()).length, 1);
+    let n = 1;
+    for (const lebih of [{ kejadian: "excel" }, { tanda: "cd34" }, { klien_id: "2c5f39cb-3ab2-4e4c-b4a6-fa2ab6d2c1bb" },
+      { klien_id: undefined }, { user_agent: "peramban lain" }]) {
+      await catat(laporan(lebih));
+      n += 1;
+      assert.equal((await baris()).length, n, JSON.stringify(lebih));
+      await catat(laporan(lebih));
+      assert.equal((await baris()).length, n, `repeat of ${JSON.stringify(lebih)}`);
+    }
+    await catat(laporan(), "UJIPENUH"); // another batch is another report
+    assert.equal((await baris("UJIPENUH")).length, 1);
+
+    await pool.query("update ujian.kunjungan set saat = saat - interval '61 seconds' where gelombang = 'UJILIHAT'");
+    await catat(laporan());
+    assert.equal((await baris()).length, n + 1);
+  });
+
+  test("at most 2000 rows per batch; another batch is not affected", async () => {
+    const isi = (banyak) => pool.query(
+      `insert into ujian.kunjungan (gelombang, kejadian, saat)
+       select 'UJIPENUH', 'buka', now() - interval '1 day' from generate_series(1, $1::int)`, [banyak]);
+    const hitung = async () =>
+      (await pool.query("select count(*)::int as n from ujian.kunjungan where gelombang = 'UJIPENUH'")).rows[0].n;
+    await isi(1999);
+    assert.deepEqual(await catat(laporan(), "UJIPENUH"), { ok: true });
+    assert.equal(await hitung(), 2000, "the 2000th row is stored");
+    assert.deepEqual(await catat(laporan({ kejadian: "excel" }), "UJIPENUH"), { ok: true });
+    assert.equal(await hitung(), 2000, "nothing above 2000");
+    assert.deepEqual(await catat(laporan()), { ok: true });
+    assert.equal((await baris()).length, 1);
+  });
+
+  test("anon and authenticated cannot touch the log, the view or the tags; service_role reads both", async () => {
+    await catat(laporan());
+    for (const peran of ["anon", "authenticated"]) {
+      for (const sql of [
+        "select * from ujian.kunjungan",
+        "insert into ujian.kunjungan (gelombang, kejadian) values ('UJILIHAT', 'buka')",
+        "update ujian.kunjungan set tanda = 'zz99'",
+        "delete from ujian.kunjungan",
+        "select * from ujian.v_kunjungan",
+        "select tanda, nama from ujian.undangan",
+      ]) {
+        await assert.rejects(sebagai(peran, sql, [], true), (e) => e.code === "42501", `${peran}: ${sql}`);
+      }
+      for (const nama of ["ujian.kunjungan", "ujian.v_kunjungan", "ujian.undangan"]) {
+        const h = await pool.query("select has_table_privilege($1, $2, 'select, insert, update, delete') as h", [peran, nama]);
+        assert.equal(h.rows[0].h, false, `${peran} ${nama}`);
+      }
+    }
+    assert.equal((await sebagai("service_role", "select * from ujian.kunjungan where gelombang = 'UJILIHAT'")).rowCount, 1);
+    assert.equal((await sebagai("service_role", "select * from ujian.v_kunjungan where gelombang = 'UJILIHAT'")).rowCount, 1);
+  });
+
+  const lihat = async () =>
+    (await sebagai("service_role",
+      "select tanda, nama_undangan, nama_peserta, klien_id::text as klien_id from ujian.v_kunjungan where gelombang = 'UJILIHAT' order by id"))
+      .rows;
+
+  test("v_kunjungan adds the invitation's name and the later registration's name, one row per visit", async () => {
+    await pool.query(
+      `insert into ujian.undangan (gelombang, hp_norm, tanda, nama) values
+       ('UJILIHAT', '81299900001', 'ab12', 'Undangan Contoh'), ('UJILIHAT', '81299900002', null, 'Tanpa Tanda'),
+       ('UJILIHAT', '81299900003', null, 'Tanpa Tanda Dua'), ('UJIPENUH', '81299900001', 'ab12', 'Gelombang Lain')`);
+    const lain = "2c5f39cb-3ab2-4e4c-b4a6-fa2ab6d2c1bb";
+    await catat(laporan({ klien_id: KLIEN }));
+    await catat(laporan({ tanda: "", klien_id: lain }));
+    await catat(laporan({ tanda: "zz99", klien_id: undefined }));
+    assert.deepEqual(await lihat(), [
+      { tanda: "ab12", nama_undangan: "Undangan Contoh", nama_peserta: null, klien_id: KLIEN },
+      { tanda: "", nama_undangan: null, nama_peserta: null, klien_id: lain },
+      { tanda: "zz99", nama_undangan: null, nama_peserta: null, klien_id: null },
+    ]);
+
+    // A registration from the same browser, made afterwards; one without a browser id matches no visit.
+    await daftar({ nama: "Peserta Kunjungan", klien_id: KLIEN }, "UJILIHAT");
+    await daftar({ nama: "Peserta Tanpa Klien" }, "UJILIHAT");
+    assert.deepEqual((await lihat()).map((x) => [x.nama_undangan, x.nama_peserta]),
+      [["Undangan Contoh", "Peserta Kunjungan"], [null, null], [null, null]]);
+  });
+
+  test("v_kunjungan keeps one row per visit when one browser registered two phone numbers", async () => {
+    await catat(laporan({ tanda: "" }));
+    // ujian_daftar accepts this: the same browser id with another number (e.g. a corrected typing mistake).
+    await daftar({ nama: "Peserta Nomor Satu", klien_id: KLIEN }, "UJILIHAT");
+    await daftar({ nama: "Peserta Nomor Dua", klien_id: KLIEN }, "UJILIHAT");
+    const r = await lihat();
+    assert.equal(r.length, 1, `one visit, ${r.length} rows: ${JSON.stringify(r)}`);
+  });
+
+  test("a tag is unique within a batch; invitations without a tag are not limited", async () => {
+    const undang = (gelombang, hp, tanda) =>
+      pool.query("insert into ujian.undangan (gelombang, hp_norm, tanda) values ($1, $2, $3)", [gelombang, hp, tanda]);
+    await undang("UJILIHAT", "81299900001", "ab12");
+    await assert.rejects(undang("UJILIHAT", "81299900002", "ab12"), (e) => e.code === "23505");
+    await undang("UJIPENUH", "81299900002", "ab12");
+    await undang("UJILIHAT", "81299900003", null);
+    await undang("UJILIHAT", "81299900004", null);
+    for (const tanda of ["abc", "AB12", "a".repeat(13)]) {
+      await assert.rejects(undang("UJILIHAT", "81299900005", tanda), (e) => e.code === "23514", tanda);
+    }
+  });
+
+  test("skema.sql applied again keeps the visits and the tagged invitations", async () => {
+    await pool.query(
+      `insert into ujian.undangan (gelombang, hp_norm, tanda, nama) values ('UJILIHAT', '81299900001', 'ab12', 'Undangan Contoh')`);
+    await catat(laporan());
+    await catat(laporan({ kejadian: "excel" }));
+    const isi = async () => ({
+      kunjungan: (await pool.query("select * from ujian.kunjungan order by id")).rows,
+      undangan: (await pool.query("select * from ujian.undangan order by gelombang, hp_norm")).rows,
+    });
+    const dulu = await isi();
+    await pool.query(fs.readFileSync(path.join(AKAR, "db/skema.sql"), "utf8"));
+    assert.deepEqual(await isi(), dulu);
+    assert.equal((await lihat())[0].nama_undangan, "Undangan Contoh");
+    assert.deepEqual(await catat(laporan({ tanda: "cd34" })), { ok: true });
+    assert.equal((await baris()).length, 3);
   });
 });
 

@@ -39,11 +39,12 @@ alter table ujian.undangan add column if not exists nama text check (char_length
 create unique index if not exists undangan_gelombang_tanda_unik on ujian.undangan (gelombang, tanda);
 
 -- Revision 7: one row each time the app reports that the link was opened (`buka`) or that the candidate went
--- on to the Excel practice test (`excel`). Written only by public.ujian_catat. Anybody can call that function
--- with any tag, so a row is a hint for the owner, never proof of who it was.
+-- on to the Excel practice test (`excel`). Written only by public.ujian_catat. Anybody can call that function,
+-- so a row is a hint for the owner, never proof of who it was. `tanda` is empty or the tag of an invitation
+-- of that batch. Rows go with their batch when it is deleted.
 create table if not exists ujian.kunjungan (
   id bigint generated always as identity primary key,
-  gelombang text not null references ujian.gelombang (kode),
+  gelombang text not null references ujian.gelombang (kode) on delete cascade,
   kejadian text not null check (kejadian in ('buka', 'excel')),
   tanda text not null default '' check (tanda ~ '^[a-z0-9]{0,12}$'),
   saat timestamptz not null default now(),
@@ -421,7 +422,14 @@ select k.id,
        k.klien_id
   from ujian.kunjungan k
   left join ujian.undangan u on u.gelombang = k.gelombang and u.tanda = k.tanda and k.tanda <> ''
-  left join ujian.peserta p on p.gelombang = k.gelombang and p.klien_id = k.klien_id;
+  -- one candidate at most (the first to register from that browser), so a visit is always one row
+  left join lateral (
+    select p1.nama
+      from ujian.peserta p1
+     where p1.gelombang = k.gelombang and p1.klien_id = k.klien_id
+     order by p1.daftar_at, p1.id
+     limit 1
+  ) p on true;
 
 -- ---------------------------------------------------------------------------------------------------------
 -- API (schema public, reachable by the browser). Every answer is jsonb; refusals are {ok:false, kode}.
@@ -594,8 +602,10 @@ $$;
 
 -- 2b. Revision 7: the app reports that the link was opened, or that the candidate went on to the Excel test.
 -- It always answers {ok:true}: it tells the caller nothing (not even whether the code or the tag exists), and
--- a report that does not fit is dropped without an error. Bounds against flooding: at most 2000 rows per
--- batch, and a repeat of the same report from the same browser within a minute is not stored.
+-- a report that does not fit, or cannot be stored, is dropped without an error. Bounds against flooding: a
+-- repeat of the same report from the same browser within a minute is not stored; reports without an
+-- invitation's tag share 2000 rows per batch; each invitation's tag has 200 rows of its own, so a flood of
+-- untagged reports cannot stop the personal links from being logged.
 create function public.ujian_catat(p_kode text, p_data jsonb)
 returns jsonb
 language plpgsql
@@ -628,8 +638,10 @@ begin
     return jsonb_build_object('ok', true);
   end if;
 
+  -- A tag counts only when an invitation of this batch carries it; any other is stored as no tag.
   v_tanda := lower(coalesce(ujian._teks(v_d -> 'tanda'), ''));
-  if v_tanda !~ '^[a-z0-9]{4,12}$' then
+  if v_tanda !~ '^[a-z0-9]{4,12}$'
+     or not exists (select 1 from ujian.undangan u where u.gelombang = v_kode and u.tanda = v_tanda) then
     v_tanda := '';
   end if;
 
@@ -647,7 +659,8 @@ begin
   -- One at a time per batch, so two calls at once cannot both pass the bounds below.
   perform pg_advisory_xact_lock(hashtextextended('ujian.kunjungan:' || v_kode, 0));
 
-  if (select count(*) from ujian.kunjungan k where k.gelombang = v_kode) >= 2000 then
+  if (select count(*) from ujian.kunjungan k where k.gelombang = v_kode and k.tanda = v_tanda)
+     >= case when v_tanda = '' then 2000 else 200 end then
     return jsonb_build_object('ok', true);
   end if;
   if exists (
@@ -663,6 +676,11 @@ begin
   insert into ujian.kunjungan (gelombang, kejadian, tanda, saat, klien_id, user_agent, layar)
   values (v_kode, v_kejadian, v_tanda, v_now, v_klien, v_ua, v_layar);
   return jsonb_build_object('ok', true);
+exception
+  -- A report that cannot be stored (a read-only transaction, a check that refuses it) is dropped like any
+  -- other: the answer stays the same, so it tells the caller nothing.
+  when others then
+    return jsonb_build_object('ok', true);
 end;
 $$;
 

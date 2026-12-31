@@ -165,18 +165,24 @@ function uuidBaru() {
 
 /** This browser's id (kept in memory and, when possible, in localStorage); null when no random source works. */
 function klienId() {
-  if (!s.klienId) {
-    const ada = baca(K_KLIEN);
-    if (typeof ada === "string" && POLA_UUID.test(ada)) s.klienId = ada.toLowerCase();
-    else {
-      try {
-        s.klienId = uuidBaru();
-      } catch {
-        return null;
-      }
-      tulis(K_KLIEN, s.klienId);
-    }
+  // The stored id wins over the one in memory: another tab may have pressed "Daftarkan peserta lain" (which
+  // removes it) since this tab last looked, and this tab must then not go on with the earlier person's id.
+  const ada = baca(K_KLIEN);
+  if (typeof ada === "string" && POLA_UUID.test(ada)) {
+    s.klienId = ada.toLowerCase();
+    s.klienTakTersimpan = false;
+    return s.klienId;
   }
+  // Nothing stored. Keep the id in memory only when this browser cannot store one at all.
+  if (s.klienId && s.klienTakTersimpan) return s.klienId;
+  try {
+    s.klienId = uuidBaru();
+  } catch {
+    s.klienId = null;
+    return null;
+  }
+  tulis(K_KLIEN, s.klienId);
+  s.klienTakTersimpan = baca(K_KLIEN) !== s.klienId;
   return s.klienId;
 }
 
@@ -1459,7 +1465,17 @@ function layarSelesai() {
       // No digits on this screen (the tests read any digit here as a score).
       el("p", {}, "Tes ini dikerjakan di HP ini, di browser yang sama. Aturan dan lamanya dijelaskan di halaman tes. Waktu baru berjalan setelah Anda menekan tombol mulai di sana."),
       el("p", { class: "tebal" }, "Di akhir tes muncul kode: kirim kode itu ke panitia melalui WhatsApp."),
-      el("a", { class: "tombol", href: tautanExcel(), onclick: () => catat("excel", baca(K_KODE)) }, "Buka tes praktik Excel"),
+      el(
+        "a",
+        {
+          class: "tombol",
+          href: tautanExcel(),
+          onclick: () => catat("excel", baca(K_KODE) ?? s.info?.kode),
+          // the middle button opens the link in a new tab without a click event
+          onauxclick: (e) => e.button === 1 && catat("excel", baca(K_KODE) ?? s.info?.kode),
+        },
+        "Buka tes praktik Excel",
+      ),
     ),
     tombol("Daftarkan peserta lain di HP ini", pesertaLain, "tombol kedua"),
   );
@@ -1483,7 +1499,11 @@ function pesertaLain() {
   const kode = POLA_KODE.test(dariTautan) ? dariTautan : normalKode(baca(K_KODE) ?? s.info?.kode);
   hapusSimpananPeserta(s.token); // Revision 4: no draft or section copy of the earlier candidate stays
   hapus(K_TOKEN);
-  hapus(K_TANDA); // the next person on this phone is not the one the personal link was made for
+  // The next person on this phone is not the one the stored tag was made for. If this page was opened with
+  // another person's personal link, that tag is theirs.
+  hapus(K_TANDA);
+  if (tandaTunda) tulis(K_TANDA, tandaTunda);
+  tandaTunda = null;
   hapus(K_KLIEN);
   s.klienId = null;
   s.token = null;
@@ -1556,9 +1576,17 @@ function daftarkanSw() {
 }
 
 // The tag of a personal link (?u=TAG): kept on this phone, so later reports carry it too.
+// While a candidate is registered on this phone the stored tag stays theirs: a different tag in the link
+// belongs to whoever opened it, and waits (tandaTunda) until "Daftarkan peserta lain di HP ini" is pressed.
+let tandaTunda = null;
 {
   const t = String(new URLSearchParams(location.search).get("u") ?? "").trim().toLowerCase();
-  if (POLA_TANDA.test(t)) tulis(K_TANDA, t);
+  if (POLA_TANDA.test(t)) {
+    const token = baca(K_TOKEN);
+    if (typeof token === "string" && POLA_UUID.test(token)) {
+      if (t !== baca(K_TANDA)) tandaTunda = t;
+    } else tulis(K_TANDA, t);
+  }
 }
 
 // The code in the link this page was opened with (the address loses it once a candidate is registered).

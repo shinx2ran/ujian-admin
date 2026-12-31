@@ -290,15 +290,20 @@ the phone behaves without a connection.
 1. **Personal links.** An invitation may carry a tag: `undangan.tanda` (4-12 lower-case letters or digits, unique
    per batch) and `undangan.nama` (for the owner's reading only). The candidate's link is
    `?k=KODE&u=TAG`. The app keeps the tag on the phone (`ujian.tanda`) and takes `u` out of the address together
-   with `k`. "Daftarkan peserta lain di HP ini" forgets it. Tags and names live only in the database.
+   with `k`. "Daftarkan peserta lain di HP ini" forgets it. While a candidate is registered on the phone, a
+   link with another tag does not replace theirs: it waits and becomes the tag of the next person registered
+   there. Tags and names live only in the database.
 2. **`public.ujian_catat(p_kode text, p_data jsonb)`**, callable like the other six: p_data
    {kejadian: 'buka' | 'excel', tanda?, klien_id?, user_agent?, layar?}. It writes one row into
    `ujian.kunjungan` (gelombang, kejadian, tanda, saat, klien_id, user_agent, layar) and always answers
    {ok:true}: nothing about the code, the tag or the row count can be learned from it. A report that does not
-   fit (unknown or closed batch, other kejadian) is dropped; a tag, id or screen size that does not fit is
-   stored empty. Bounds: 2000 rows per batch; the same report from the same browser within 60 s is stored once.
+   fit (unknown or closed batch, other kejadian) or cannot be stored is dropped; a tag that no invitation of
+   the batch carries, and an id or screen size that does not fit, are stored empty. Bounds: the same report
+   from the same browser within 60 s is stored once; untagged reports share 2000 rows per batch; each
+   invitation's tag has 200 rows of its own (a flood of untagged reports cannot switch the personal links'
+   log off). Visits are deleted with their batch.
 3. **When the app calls it:** `buka` after `ujian_info` accepted the code (link opened or code typed), `excel`
    when "Buka tes praktik Excel" is pressed. Never awaited, never retried, errors swallowed.
 4. **Reading:** view `ujian.v_kunjungan` adds the invitation's name for a tagged row and the name of the
-   candidate who later registered from the same browser (`klien_id`). Anyone can send any tag, so a row is a
-   hint, not proof.
+   candidate who registered from the same browser (`klien_id`; the first one when there are several), always
+   one row per visit. Anyone who knows a tag can send it, so a row is a hint, not proof.

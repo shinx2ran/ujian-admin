@@ -1879,3 +1879,143 @@ describe("tes praktik Excel", () => {
     }
   });
 });
+
+// ---------------------------------------------------------------------------------------------------------
+// Revision 7: the visit log (?u=TAG links, ujian_catat)
+// ---------------------------------------------------------------------------------------------------------
+
+describe("revision 7: visit log", () => {
+  const RUTE = "**/rest/v1/rpc/ujian_catat";
+  const simpanan = (page, kunci) => page.evaluate((k) => JSON.parse(localStorage.getItem(k)), kunci);
+  const kunjungan = async (klien) =>
+    (await pool.query(
+      `select kejadian, tanda, klien_id::text as klien, user_agent, layar, gelombang from ujian.kunjungan
+        where klien_id = $1 order by id`, [klien])).rows;
+
+  /** The rows of this phone's browser id, once there are `n` of them (the app does not wait for the report). */
+  async function tungguKunjungan(page, n) {
+    const klien = await tungguSampai(() => simpanan(page, "ujian.klien"), "browser id");
+    return tungguSampai(async () => {
+      const r = await kunjungan(klien);
+      return r.length >= n ? r : null;
+    }, `${n} visit rows`);
+  }
+
+  test("a personal link writes a 'buka' row with the tag, and the registration later has the same browser id", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await page.goto(`${dasar}/?k=UJICOBA&u=ab12`);
+    await judul(page, "Data diri").waitFor();
+    const r = await tungguKunjungan(page, 1);
+    assert.equal(r.length, 1);
+    assert.equal(r[0].kejadian, "buka");
+    assert.equal(r[0].tanda, "ab12");
+    assert.equal(r[0].gelombang, "UJICOBA");
+    assert.equal(r[0].user_agent, await page.evaluate(() => navigator.userAgent.slice(0, 300)));
+    assert.match(r[0].layar, /^\d{2,5}x\d{2,5}@1$/);
+    const hp = await isiData(page, { nama: "Peserta Tautan Pribadi" });
+    await tekan(page, "Daftar");
+    await judul(page, "Sebelum mulai").waitFor();
+    const q = new URL(page.url()).searchParams;
+    assert.equal(q.has("k"), false, page.url());
+    assert.equal(q.has("u"), false, page.url());
+    const p = await pool.query("select klien_id::text as klien from ujian.peserta where hp_norm = $1", [hp.slice(1)]);
+    assert.equal(p.rows[0].klien, r[0].klien);
+    const v = await pool.query("select nama_peserta from ujian.v_kunjungan where klien_id = $1", [r[0].klien]);
+    assert.deepEqual(v.rows, [{ nama_peserta: "Peserta Tautan Pribadi" }]);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("without a tag, with a bad tag, or with the code typed by hand, the 'buka' row has an empty tag", async () => {
+    for (const alamat of ["/?k=UJICOBA", "/?k=UJICOBA&u=A%20B!", `/?k=UJICOBA&u=${"a".repeat(20)}`, "/"]) {
+      const { ctx, page, galat } = await halamanBaru();
+      await page.goto(`${dasar}${alamat}`);
+      if (alamat === "/") {
+        await page.getByLabel("Kode ujian").fill("ujicoba");
+        await tekan(page, "Lanjut");
+      }
+      await judul(page, "Data diri").waitFor();
+      const r = await tungguKunjungan(page, 1);
+      assert.deepEqual(r.map((x) => [x.kejadian, x.tanda, x.gelombang]), [["buka", "", "UJICOBA"]], alamat);
+      assert.equal(await simpanan(page, "ujian.tanda"), null, alamat);
+      assert.deepEqual(galat, [], alamat);
+      await ctx.close();
+    }
+  });
+
+  test("pressing the Excel button writes an 'excel' row with the tag, and the Excel page still opens", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await page.goto(`${dasar}/?k=UJICOBA&u=ef56`);
+    await judul(page, "Data diri").waitFor();
+    await isiData(page);
+    await tekan(page, "Daftar");
+    await judul(page, "Sebelum mulai").waitFor();
+    await selesaikanLewatApi(await tokenDari(page));
+    await page.reload();
+    await judul(page, "Terima kasih").waitFor();
+    await page.getByRole("link", { name: "Buka tes praktik Excel" }).click();
+    await page.waitForURL(/\/excel\/\?p=/);
+    assert.equal(await page.title(), "Tes praktik Excel");
+    const r = await tungguKunjungan(page, 2);
+    assert.deepEqual(r.map((x) => [x.kejadian, x.tanda, x.gelombang]), [["buka", "ef56", "UJICOBA"], ["excel", "ef56", "UJICOBA"]]);
+    assert.equal(r[1].klien, r[0].klien);
+    assert.equal(r[1].user_agent, r[0].user_agent);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("a report that fails or never answers blocks nothing and shows no error", async () => {
+    for (const cara of ["abort", "hang", "error"]) {
+      const { ctx, page, galat } = await halamanBaru();
+      let dicoba = 0;
+      await page.route(RUTE, async (route) => {
+        dicoba += 1;
+        if (cara === "abort") await route.abort();
+        else if (cara === "error") await route.fulfill({ status: 500, contentType: "application/json", body: "{}" });
+        // "hang": never answered
+      });
+      await page.goto(`${dasar}/?k=UJICOBA&u=gh78`);
+      await judul(page, "Data diri").waitFor({ timeout: 4000 });
+      await tungguSampai(() => dicoba === 1, `${cara}: 'buka' was tried`);
+      assert.equal(await page.locator(".kotak-galat:visible").count(), 0, cara);
+      await isiData(page);
+      await tekan(page, "Daftar");
+      await judul(page, "Sebelum mulai").waitFor();
+      const klien = await simpanan(page, "ujian.klien");
+      await selesaikanLewatApi(await tokenDari(page));
+      await page.reload();
+      await judul(page, "Terima kasih").waitFor();
+      await page.getByRole("link", { name: "Buka tes praktik Excel" }).click();
+      await page.waitForURL(/\/excel\/\?p=/, { timeout: 4000 });
+      assert.equal(await page.title(), "Tes praktik Excel", cara);
+      await tungguSampai(() => dicoba === 2, `${cara}: 'excel' was tried once, 'buka' not retried`);
+      assert.deepEqual(await kunjungan(klien), [], cara);
+      assert.deepEqual(galat, [], cara);
+      await ctx.close();
+    }
+  });
+
+  test("\"Daftarkan peserta lain di HP ini\" forgets the tag of the personal link", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await page.goto(`${dasar}/?k=UJICOBA&u=cd34`);
+    await judul(page, "Data diri").waitFor();
+    const lama = await tungguKunjungan(page, 1);
+    await isiData(page);
+    await tekan(page, "Daftar");
+    await judul(page, "Sebelum mulai").waitFor();
+    assert.equal(await simpanan(page, "ujian.tanda"), "cd34");
+    await selesaikanLewatApi(await tokenDari(page));
+    await page.reload();
+    await judul(page, "Terima kasih").waitFor();
+    await tekan(page, "Daftarkan peserta lain di HP ini");
+    await judul(page, "Ujian Seleksi Admin").waitFor();
+    assert.equal(await simpanan(page, "ujian.tanda"), null);
+    await tekan(page, "Lanjut");
+    await judul(page, "Data diri").waitFor();
+    const baru = await tungguKunjungan(page, 1);
+    assert.deepEqual(baru.map((x) => [x.kejadian, x.tanda]), [["buka", ""]]);
+    assert.notEqual(baru[0].klien, lama[0].klien);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+});
