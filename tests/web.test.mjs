@@ -568,6 +568,10 @@ describe("aplikasi peserta", () => {
       assert.equal(await page.locator(`#${k}`).getAttribute("aria-invalid"), "true", k);
     }
     assert.equal((await page.locator("#sekolah-galat").textContent()).trim(), "");
+    assert.equal(
+      (await page.locator("#hp-galat").textContent()).trim(),
+      "Nomor HP tidak valid atau tidak terdaftar. Pakai nomor WhatsApp yang menerima tautan ujian, contoh 0812 3456 7890.",
+    );
     assert.equal(await page.evaluate(() => document.activeElement?.id), "nama");
     const n = await pool.query("select count(*)::int as n from ujian.peserta where nama = 'AB'");
     assert.equal(n.rows[0].n, 0);
@@ -1523,5 +1527,228 @@ describe("revision 5", () => {
     assert.ok(await salinanDari(page, token), "the opened section has a copy on the phone");
     assert.deepEqual(galat, []);
     await ctx.close();
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------
+// The Excel practice test (web/excel/): a page of its own, linked from the finished screen
+// ---------------------------------------------------------------------------------------------------------
+
+const alamatExcel = (p, nama) => `${dasar}/excel/?p=${p}&n=${encodeURIComponent(nama)}`;
+const sel = (page, r, c) => page.locator(`td[data-r="${r}"][data-c="${c}"]`);
+const lembar = (page, nama) => page.locator(`.tab button[data-s="${nama}"]`).click();
+const alat = (page, nama) => page.locator(`.alat button[data-b="${nama}"]`).click();
+
+/** From the start screen of the Excel page (name already filled in) to the running worksheet. */
+async function mulaiExcel(page) {
+  await page.getByRole("button", { name: "Lanjut ke pengumuman" }).click();
+  await page.locator("#siap").check();
+  await page.locator("#gas").click();
+  await page.locator("#kerja").waitFor();
+}
+
+/** Selects the cell (0-based row and column, row 0 is the header), types into the formula bar, presses Enter. */
+async function ketikSel(page, r, c, teks) {
+  await sel(page, r, c).click();
+  await page.locator("#fx").fill(teks);
+  await page.locator("#fx").press("Enter");
+}
+
+/** The shown text of every cell of the open sheet, row by row. */
+const isiLembar = (page) =>
+  page.locator("#wadah tbody tr").evaluateAll((baris) => baris.map((tr) => [...tr.querySelectorAll("td")].map((t) => t.textContent)));
+
+/** The finished code, once the page has made it. */
+async function kodeHasil(page) {
+  await page.locator("#akhir").waitFor();
+  return tungguSampai(async () => {
+    const v = await page.locator("#kode").inputValue();
+    return v.startsWith("TESEXCEL") ? v : null;
+  }, "result code");
+}
+
+/** A TCP relay to the test server that can be cut, so that the service worker's own requests fail too. */
+async function perantara() {
+  const tujuan = Number(new URL(dasar).port);
+  const soket = new Set();
+  const s = net.createServer((masuk) => {
+    const keluar = net.connect(tujuan, "127.0.0.1");
+    for (const x of [masuk, keluar]) {
+      soket.add(x);
+      x.on("error", () => {});
+      x.on("close", () => soket.delete(x));
+    }
+    masuk.pipe(keluar).pipe(masuk);
+  });
+  await new Promise((r) => s.listen(0, "127.0.0.1", r));
+  return {
+    url: `http://127.0.0.1:${s.address().port}`,
+    putus() {
+      if (s.listening) s.close();
+      for (const x of soket) x.destroy();
+    },
+  };
+}
+
+describe("tes praktik Excel", () => {
+  test("two candidates on one phone get separate work on the Excel page", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    const A = alamatExcel("aaaa1111", "Budi Pertama");
+    await page.goto(A);
+    assert.equal(await page.locator("#nama").inputValue(), "Budi Pertama");
+    await mulaiExcel(page);
+    await page.locator("#selesai").click();
+    await page.locator("#ya").click();
+    const kodeA = await kodeHasil(page);
+
+    await page.goto(alamatExcel("bbbb2222", "Sari Kedua"));
+    assert.equal(await page.locator("#akhir").isVisible(), false, "the first candidate's finished screen");
+    assert.equal(await page.locator("#awal").isVisible(), true);
+    assert.equal(await page.locator("#nama").inputValue(), "Sari Kedua");
+
+    await page.goto(A);
+    assert.equal(await kodeHasil(page), kodeA);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("a reload is not taken for another tab; a real second tab is", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    const alamat = alamatExcel("cccc3333", "Peserta Muat Ulang");
+    await page.goto(alamat);
+    await mulaiExcel(page);
+    for (let i = 1; i <= 6; i++) {
+      await page.reload();
+      await page.locator("#kerja").waitFor();
+      const awal = await page.locator("#jam").textContent();
+      await tungguSampai(async () => (await page.locator("#jam").textContent()) !== awal, `timer runs after reload ${i}`, 3000);
+      assert.equal(await page.locator("#lain").isVisible(), false, `overlay after reload ${i}`);
+    }
+    // The write of the page being left can reach the reloaded page late. Headless Chromium does not do that
+    // on its own, so the event is delivered here: what it carries was written by this same tab.
+    await page.evaluate(() => {
+      const key = Object.keys(localStorage).find((k) => k.startsWith("tes-excel-2"));
+      dispatchEvent(new StorageEvent("storage", { key, newValue: localStorage.getItem(key) }));
+    });
+    assert.equal(await page.locator("#lain").isVisible(), false, "a write of this same tab");
+
+    const dua = await ctx.newPage();
+    await dua.goto(alamat);
+    await dua.locator("#kerja").waitFor();
+    await ketikSel(dua, 1, 8, "contoh");
+    await page.locator("#lain").waitFor({ timeout: 5000 });
+    assert.equal(await dua.locator("#lain").isVisible(), false);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("fill down after Enter copies the entry just made; on an empty cell it only says so", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await page.goto(alamatExcel("dddd4444", "Peserta Isi Bawah"));
+    await mulaiExcel(page);
+    const sebelum = await isiLembar(page);
+    await ketikSel(page, 1, 6, "=E2*F2");
+    assert.equal(await page.locator("#alamat").textContent(), "G3");
+    await alat(page, "isi");
+
+    // Qty x Harga of the twenty data rows, in the order the sheet starts with.
+    const jumlah = [
+      "70.000", "220.000", "84.000", "48.000", "350.000", "190.000", "54.000", "65.000", "250.000", "220.000",
+      "180.000", "55.000", "72.000", "425.000", "50.000", "72.000", "87.500", "135.000", "250.000", "76.000",
+    ];
+    const harap = sebelum.map((baris, r) => baris.map((v, c) => (c === 6 && r >= 1 && r <= 20 ? jumlah[r - 1] : v)));
+    assert.deepEqual(await isiLembar(page), harap);
+
+    await sel(page, 4, 7).click(); // H5: an empty note, nothing just entered
+    await alat(page, "isi");
+    assert.match(await page.locator("#status").textContent(), /^Sel ini kosong/);
+    assert.deepEqual(await isiLembar(page), harap);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("formulas: a leading plus, SUMPRODUCT over a condition, and percentages typed or computed", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await page.goto(alamatExcel("eeee5555", "Peserta Rumus"));
+    await mulaiExcel(page);
+    await ketikSel(page, 1, 8, "+E2*F2");
+    assert.equal(await sel(page, 1, 8).textContent(), "70.000");
+    // Kebersihan rows of DATA (the comparison ignores case): NK-018 3 x 18000 = 54000,
+    // NK-004 2 x 27500 = 55000, NK-002 ("kebersihan") 6 x 12000 = 72000; together 181000.
+    await ketikSel(page, 2, 8, '=SUMPRODUCT((Data!D2:D21="Kebersihan")*Data!E2:E21*Data!F2:F21)');
+    assert.equal(await sel(page, 2, 8).textContent(), "181.000");
+    await lembar(page, "Rekap");
+    await ketikSel(page, 1, 2, "24,4");
+    assert.equal(await sel(page, 1, 2).textContent(), "24,4%");
+    await ketikSel(page, 2, 2, "=1/4");
+    assert.equal(await sel(page, 2, 2).textContent(), "25%");
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("sorting the Rekap sheet leaves the TOTAL row where it is", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await page.goto(alamatExcel("ffff6666", "Peserta Urut"));
+    await mulaiExcel(page);
+    await lembar(page, "Rekap");
+    const kolomA = async () => (await isiLembar(page)).slice(1, 6).map((b) => b[0]);
+    await sel(page, 1, 0).click();
+    await alat(page, "az");
+    assert.deepEqual(await kolomA(), ["Kebersihan", "Perawatan", "Perlengkapan Kantor", "Transport", "TOTAL"]);
+    await alat(page, "za");
+    assert.deepEqual(await kolomA(), ["Transport", "Perlengkapan Kantor", "Perawatan", "Kebersihan", "TOTAL"]);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("the finished screen links to the Excel page with an id of the candidate, never the token", async () => {
+    const hasil = [];
+    for (const nama of ["Budi Contoh Tautan", "Sari Contoh Tautan"]) {
+      const { ctx, page, galat } = await halamanBaru();
+      await daftar(page, { nama });
+      const token = await tokenDari(page);
+      await selesaikanLewatApi(token);
+      await page.reload();
+      await judul(page, "Terima kasih").waitFor();
+      const tautan = page.getByRole("link", { name: "Buka tes praktik Excel" });
+      const href = await tautan.getAttribute("href");
+      const m = /^excel\/\?p=([0-9a-f]{8})&n=([^&]+)$/.exec(href);
+      assert.ok(m, `href "${href}"`);
+      assert.equal(new URLSearchParams(href.slice(href.indexOf("?"))).get("n"), nama);
+      assert.ok(!href.includes(token) && !href.includes(token.replaceAll("-", "")), "the token is not in the address");
+      assert.doesNotMatch(await page.locator("main").textContent(), /\d/, "no digit on the finished screen");
+      hasil.push(m[1]);
+      await tautan.click();
+      await page.waitForURL(/\/excel\/\?p=/);
+      assert.equal(await page.title(), "Tes praktik Excel");
+      assert.equal(await page.locator("#nama").inputValue(), nama);
+      assert.deepEqual(galat, []);
+      await ctx.close();
+    }
+    assert.notEqual(hasil[0], hasil[1]);
+  });
+
+  test("with the service worker, the Excel page and its engine reload without a connection", async () => {
+    const jalur = await perantara();
+    const { ctx, page, galat } = await halamanBaru({ sw: true });
+    try {
+      await page.goto(`${jalur.url}/?k=UJICOBA`);
+      await judul(page, "Data diri").waitFor();
+      await tungguSw(page);
+      await page.goto(`${jalur.url}/excel/?p=abab7777&n=Peserta%20Luring`);
+      assert.equal(await page.title(), "Tes praktik Excel");
+      await mulaiExcel(page);
+
+      jalur.putus(); // setOffline alone does not reach the worker's own requests
+      await ctx.setOffline(true);
+      await page.reload();
+      assert.equal(await page.title(), "Tes praktik Excel");
+      assert.equal(await page.evaluate(() => typeof HyperFormula !== "undefined"), true);
+      await page.locator("#kerja").waitFor();
+      assert.deepEqual(galat, []);
+    } finally {
+      jalur.putus();
+      await ctx.close();
+    }
   });
 });
