@@ -229,7 +229,7 @@ function pesanKolom(kolom) {
     case "nama":
       return "Tulis nama lengkap Anda (3 sampai 80 huruf).";
     case "hp":
-      return "Nomor HP tidak valid. Tulis nomor aktif, contoh 0812 3456 7890.";
+      return "Nomor HP tidak valid atau tidak terdaftar. Pakai nomor WhatsApp yang menerima tautan ujian, contoh 0812 3456 7890.";
     case "sekolah":
       return "Tulis nama sekolah Anda (3 sampai 100 huruf).";
     case "jurusan":
@@ -650,8 +650,15 @@ function layarAturan() {
         el("li", {}, "Bagian yang sudah dikirim tidak bisa dibuka lagi. Anda tidak bisa kembali ke bagian sebelumnya."),
         el("li", {}, "Jangan menutup halaman ini selama ujian. Bila koneksi terputus, buka lagi tautan yang sama: jawaban Anda tersimpan."),
         el("li", {}, "Kerjakan sendiri, tanpa bantuan orang lain."),
+        el("li", {}, "Kalkulator boleh dipakai."),
         el("li", {}, "Bila waktu bagian habis, jawaban dikirim otomatis."),
       ),
+    ),
+    el(
+      "section",
+      { class: "kartu" },
+      el("h2", {}, "Setelah ujian ini"),
+      el("p", {}, "Ada tahap kedua: tes praktik Excel, 10 tugas dalam 35 menit. Tombolnya muncul setelah ujian ini selesai, dan boleh langsung dikerjakan."),
     ),
     tombol("Mulai ujian", () => jalankan(arahkan)),
   );
@@ -1374,6 +1381,28 @@ function layarWaktuLewat() {
 
 // 5. Finished ---------------------------------------------------------------------------------------------
 
+/** The Excel practice test is a separate page under ./excel/; the name is passed on so it need not be typed again. */
+function tautanExcel() {
+  const q = new URLSearchParams();
+  if (s.token) q.set("p", kodePeserta(s.token));
+  if (s.nama) q.set("n", s.nama);
+  const t = q.toString();
+  return "excel/" + (t ? "?" + t : "");
+}
+
+/**
+ * A short id of this candidate for the Excel page, so two candidates on one phone get separate work there.
+ * A hash, never the token itself: the token is the candidate's key to the exam.
+ */
+function kodePeserta(token) {
+  let h = 2166136261;
+  for (const c of String(token)) {
+    h ^= c.charCodeAt(0);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16).padStart(8, "0");
+}
+
 function layarSelesai() {
   s.sesi = null;
   hapusSimpananPeserta(s.token);
@@ -1389,7 +1418,15 @@ function layarSelesai() {
         { class: "tebal" },
         "Jawaban Anda sudah kami terima. Panitia akan menghubungi Anda melalui WhatsApp untuk menyampaikan hasil seleksi.",
       ),
-      el("p", { class: "redup" }, "Anda boleh menutup halaman ini."),
+    ),
+    el(
+      "section",
+      { class: "kartu" },
+      el("h2", {}, "Tahap berikutnya: tes praktik Excel"),
+      // No digits on this screen (the tests read any digit here as a score).
+      el("p", {}, "Tes ini dikerjakan di HP ini, di browser yang sama. Aturan dan lamanya dijelaskan di halaman tes. Waktu baru berjalan setelah Anda menekan tombol mulai di sana."),
+      el("p", { class: "tebal" }, "Di akhir tes muncul kode: kirim kode itu ke panitia melalui WhatsApp."),
+      el("a", { class: "tombol", href: tautanExcel() }, "Buka tes praktik Excel"),
     ),
     tombol("Daftarkan peserta lain di HP ini", pesertaLain, "tombol kedua"),
   );
