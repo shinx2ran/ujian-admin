@@ -62,6 +62,15 @@ id in `ujian-situs/versi.txt` of the POS repository and push there; that reposit
 `situs-rekrutmen.yml` publishes exactly that commit and compares every served file with it. (It runs there
 because Google accepts sign-ins from that repository only.)
 
+## Second stage: the Excel practice test (`web/excel/`)
+
+A page of its own (one file with an inline script, the HyperFormula engine beside it, GPL-3.0: see
+`web/excel/hyperformula.LICENSE.txt`). It has no server side: the candidate works in a small spreadsheet and
+at the end gets a result code to send to the examiner by WhatsApp, who scores it with a separate private
+page. The exam's finish screen links to it as `excel/?p=<short hash of the token>&n=<name>`; the work is kept
+in the browser under that `p`, so two candidates on one phone do not share it. The service worker precaches
+the page (so `web/excel/` changes also need a new `VERSI`) and serves it network-first.
+
 ## Deploying the database (Supabase)
 
 1. In the Supabase SQL editor, run `db/skema.sql`. Running it again later is safe: tables and their data are

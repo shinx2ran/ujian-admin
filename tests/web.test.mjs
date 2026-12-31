@@ -1625,12 +1625,17 @@ describe("tes praktik Excel", () => {
       assert.equal(await page.locator("#lain").isVisible(), false, `overlay after reload ${i}`);
     }
     // The write of the page being left can reach the reloaded page late. Headless Chromium does not do that
-    // on its own, so the event is delivered here: what it carries was written by this same tab.
-    await page.evaluate(() => {
+    // on its own, so the event is delivered here, within the first seconds after the load: what it carries
+    // has the tab id of the page that was just left.
+    const lama = await page.evaluate(() => sessionStorage.getItem("tes-excel-tab"));
+    await page.reload();
+    await page.locator("#kerja").waitFor();
+    await page.evaluate((tab) => {
       const key = Object.keys(localStorage).find((k) => k.startsWith("tes-excel-2"));
-      dispatchEvent(new StorageEvent("storage", { key, newValue: localStorage.getItem(key) }));
-    });
-    assert.equal(await page.locator("#lain").isVisible(), false, "a write of this same tab");
+      const newValue = JSON.stringify({ ...JSON.parse(localStorage.getItem(key)), tab });
+      dispatchEvent(new StorageEvent("storage", { key, newValue }));
+    }, lama);
+    assert.equal(await page.locator("#lain").isVisible(), false, "a late write of the page that was left");
 
     const dua = await ctx.newPage();
     await dua.goto(alamat);
@@ -1663,6 +1668,128 @@ describe("tes praktik Excel", () => {
     await alat(page, "isi");
     assert.match(await page.locator("#status").textContent(), /^Sel ini kosong/);
     assert.deepEqual(await isiLembar(page), harap);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("fill down takes the cell just entered only while the cursor has not been moved", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await page.goto(alamatExcel("a1a1a1a1", "Peserta Sel Lama"));
+    await mulaiExcel(page);
+    await ketikSel(page, 1, 3, "Transport");
+    await sel(page, 8, 2).click(); // C9
+    await sel(page, 2, 3).click(); // D3
+    await alat(page, "isi");
+    const kategori = (await isiLembar(page)).slice(1, 21).map((b) => b[3]);
+    assert.deepEqual(kategori, ["Transport", ...Array(19).fill("Perlengkapan Kantor")]);
+
+    // An entry that was undone is not what Ctrl+D copies. Notes (column H) are empty from H4 down.
+    const sebelum = await isiLembar(page);
+    await ketikSel(page, 3, 7, "sementara");
+    await page.locator("#fx").press("Control+z");
+    await page.locator("#fx").press("Control+d");
+    assert.match(await page.locator("#status").textContent(), /^Sel ini kosong/);
+    assert.deepEqual(await isiLembar(page), sebelum);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("an undone entry is not filled down over the values below", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await page.goto(alamatExcel("a2a2a2a2", "Peserta Batal Isi"));
+    await mulaiExcel(page);
+    await ketikSel(page, 3, 3, "sementara"); // D4 is empty at the start; the cursor moves to D5
+    await page.locator("#fx").press("Control+z");
+    await page.locator("#fx").press("Control+d");
+    assert.equal(await sel(page, 3, 3).textContent(), "");
+    assert.equal(await sel(page, 4, 3).textContent(), "Transportasi");
+    // Ctrl+D then works from D5, where the cursor is.
+    assert.equal(await sel(page, 5, 3).textContent(), "Transportasi");
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("a fill down with no row below leaves the cursor where the screen shows it", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await page.goto(alamatExcel("a3a3a3a3", "Peserta Baris Akhir"));
+    await mulaiExcel(page);
+    await ketikSel(page, 20, 7, "akhir"); // H21, the last data row
+    await alat(page, "isi");
+    await page.locator("#fx").fill("Z");
+    await page.locator("#fx").press("Enter");
+    assert.equal(await sel(page, 20, 7).textContent(), "akhir");
+    assert.equal(await sel(page, 21, 7).textContent(), "Z");
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("a duplicated tab, which copies sessionStorage, is another tab", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await page.goto(alamatExcel("a4a4a4a4", "Peserta Tab Ganda"));
+    await mulaiExcel(page);
+    const [dua] = await Promise.all([ctx.waitForEvent("page"), page.evaluate(() => void window.open(location.href))]);
+    await dua.locator("#kerja").waitFor();
+    await page.waitForTimeout(3500);
+    await ketikSel(dua, 1, 8, "contoh");
+    await page.locator("#lain").waitFor({ timeout: 5000 });
+    assert.equal(await dua.locator("#lain").isVisible(), false);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("a stale page that still shows the running test cannot reopen a finished one", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    const alamat = alamatExcel("a5a5a5a5", "Peserta Halaman Lama");
+    // This page never hears of the other one, like a tab the phone had frozen.
+    await page.addInitScript(() => addEventListener("storage", (e) => e.stopImmediatePropagation(), true));
+    await page.goto(alamat);
+    await mulaiExcel(page);
+    const dua = await ctx.newPage();
+    await dua.goto(alamat);
+    await dua.locator("#kerja").waitFor();
+    await dua.locator("#selesai").click();
+    await dua.locator("#ya").click();
+    const kode = await kodeHasil(dua);
+
+    assert.equal(await page.locator("#kerja").isVisible(), true, "still the running test");
+    await ketikSel(page, 1, 8, "terlambat");
+    const tersimpan = await dua.evaluate(() => JSON.parse(localStorage.getItem("tes-excel-2:a5a5a5a5")));
+    assert.ok(tersimpan.end, "the stored test is still finished");
+    assert.equal(tersimpan.kode, kode);
+    assert.equal(await kodeHasil(page), kode);
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("an entry starting with plus or minus is a formula only when it reads as one", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await page.goto(alamatExcel("a6a6a6a6", "Peserta Tanda"));
+    await mulaiExcel(page);
+    const kasus = [
+      ["+E2*F2", "70.000"], // 2 x 35000
+      ["-(E2-F2)", "34.998"], // -(2 - 35000)
+      ["- A4 kertas", "- A4 kertas"],
+      ["+Rp5.000", "+Rp5.000"],
+      ["-70.000", "-70.000"],
+    ];
+    for (const [i, [ketik]] of kasus.entries()) await ketikSel(page, i + 1, 8, ketik);
+    const tampil = (await isiLembar(page)).slice(1, kasus.length + 1).map((b) => b[8]);
+    assert.deepEqual(tampil, kasus.map(([, harap]) => harap));
+    assert.match(await sel(page, 5, 8).getAttribute("class"), /(^| )n( |$)/, "-70.000 is a number (right-aligned)");
+    assert.deepEqual(galat, []);
+    await ctx.close();
+  });
+
+  test("the bare address resumes the candidate who last used the phone", async () => {
+    const { ctx, page, galat } = await halamanBaru();
+    await page.goto(alamatExcel("aaaa1111", "Budi"));
+    await mulaiExcel(page);
+    await ketikSel(page, 1, 8, "pekerjaan Budi");
+    await page.goto(`${dasar}/excel/`);
+    assert.equal(await page.locator("#kerja").isVisible(), true, "the running test, not the start screen");
+    assert.equal(await page.locator("#awal").isVisible(), false);
+    assert.equal(await page.locator("#siapa").textContent(), "Budi");
+    assert.equal(await sel(page, 1, 8).textContent(), "pekerjaan Budi");
     assert.deepEqual(galat, []);
     await ctx.close();
   });

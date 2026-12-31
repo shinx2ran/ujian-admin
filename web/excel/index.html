@@ -91,7 +91,7 @@ Anggaran:isi([["Kategori","Anggaran"],["Perawatan",1000000],["Kebersihan",300000
 const LEBAR={Data:[104,84,184,176,60,100,110,110,70],Rekap:[184,120,90,120,120,100,80,80,80],Anggaran:[184,120,90,90,90,90,80,80,80]},SHEET=Object.keys(LEBAR);
 let st=null,hf,lb="Data",ak=[1,0],uj=[1,0],mode="siap",ed=null,tunjuk=null,seret=null,undo=[],redo=[],papan=null,jamId,barisTerakhir;
 const idTab=String(Math.random()),saatMuat=Date.now();let tabLama=null;try{tabLama=sessionStorage.getItem("tes-excel-tab");sessionStorage.setItem("tes-excel-tab",idTab)}catch{}
-let baru=null,basi=false;const simpan=()=>{if(basi)return;try{if(!st.end&&JSON.parse(localStorage.getItem(KUNCI)||"null")?.end){basi=true;location.reload();return}localStorage.setItem(KUNCI,JSON.stringify(st))}catch{}};
+let baru=null,basi=false;const simpan=()=>{if(basi)return;try{{const x=JSON.parse(localStorage.getItem(KUNCI)||"null");if(x?.end&&x.end!==st.end){basi=true;location.reload();return}}localStorage.setItem(KUNCI,JSON.stringify(st))}catch{}};
 // ---- numbers and formulas
 const angka=s=>{let t=s.trim().replace(/^(-?)\s*Rp\.?\s*/i,"$1").replace(/,-+$/,""),p=1;if(/%$/.test(t)){p=.01;t=t.slice(0,-1).trim()}
  if(/^-?\d{1,3}(\.\d{3})+(,\d+)?$/.test(t))t=t.replace(/\./g,"").replace(",",".");else if(/^-?\d+,\d+$/.test(t))t=t.replace(",",".");else if(!/^-?\d+(\.\d+)?$/.test(t))return null;return +(t*p).toPrecision(15)};
@@ -109,7 +109,7 @@ const bangun=()=>{hf?.destroy();hf=HyperFormula.buildFromSheets(Object.fromEntri
 const tampil=(s,r,c)=>{const v=nilai(s,r,c);if(v===null||v==="")return["",""];if(typeof v==="number")return[s==="Rekap"&&c===2&&r?(Math.abs(v)>1?v:v*100).toLocaleString("id-ID",{maximumFractionDigits:1})+"%":v.toLocaleString("id-ID",{maximumFractionDigits:2}),"n"];return[typeof v==="boolean"?(v?"TRUE":"FALSE"):v,/^#/.test(v)?"x":""]};
 // ---- changes
 function ubah(daftar){baru=null;daftar=daftar.filter(([s,r,c,v])=>st.raw[s][r][c]!==v);if(!daftar.length)return;const lama=daftar.map(([s,r,c])=>[s,r,c,st.raw[s][r][c]]);undo.push([lama,daftar]);if(undo.length>200)undo.shift();redo=[];pasang(daftar)}
-function pasang(d){hf.batch(()=>d.forEach(([s,r,c,v])=>{st.raw[s][r][c]=v;hf.setCellContents({sheet:hf.getSheetId(s),row:r,col:c},keHf(v))}));simpan();gambar()}
+function pasang(d){hf.batch(()=>d.forEach(([s,r,c,v])=>{st.raw[s][r][c]=v;hf.setCellContents({sheet:hf.getSheetId(s),row:r,col:c},keHf(v))}));simpan();bangun();gambar()}
 const kotak=()=>[Math.min(ak[0],uj[0]),Math.min(ak[1],uj[1]),Math.max(ak[0],uj[0]),Math.max(ak[1],uj[1])];
 const alamat=(r,c)=>H[c]+(r+1);
 // ---- drawing
@@ -157,7 +157,7 @@ function urut(naik){const k=ak[1];let n=1;while(n<BR&&st.raw[lb][n].some(x=>x!==
  const id=Array.from({length:n-1},(_,i)=>i+1),kk=Object.fromEntries(id.map(i=>[i,kunci(i)]));id.sort((x,y)=>{const p=kk[x],q=kk[y],kp=p===null||p==="",kq=q===null||q==="";if(kp||kq)return kp-kq||x-y;const h=typeof p==="number"&&typeof q==="number"?p-q:typeof p==="number"?-1:typeof q==="number"?1:String(p).localeCompare(String(q),"id");return(naik?h:-h)||x-y});
  const u=[],asal=st.raw[lb].map(r=>[...r]);id.forEach((dr,i)=>{const ke=i+1;if(dr!==ke)for(let c=0;c<KL;c++)u.push([lb,ke,c,salinSel(asal[dr][c],ke-dr,0)])});ubah(u);pilih(...ak);$("status").textContent="Diurutkan menurut kolom "+H[k]+"."}
 function hapus(){const [a,b,c,d]=kotak(),u=[];for(let r=a;r<=c;r++)for(let k=b;k<=d;k++)if(st.raw[lb][r][k]!=="")u.push([lb,r,k,""]);ubah(u);$("fx").value=st.raw[lb][ak[0]][ak[1]]}
-function mundur(dari,ke,i){const x=dari.pop();if(!x)return;ke.push(x);const s=x[i][0][0];if(s!==lb){lb=s;tabel()}pasang(x[i]);bangun();pilih(...ak)}
+function mundur(dari,ke,i){const x=dari.pop();if(!x)return;ke.push(x);const s=x[i][0][0];if(s!==lb){lb=s;tabel()}pasang(x[i]);pilih(...ak)}
 const AKSI={undo:()=>mundur(undo,redo,0),redo:()=>mundur(redo,undo,1),isi:isiBawah,az:()=>urut(true),za:()=>urut(false),del:hapus,sum(){let r=ak[0]-1;while(r>0&&typeof nilai(lb,r,ak[1])==="number")r--;if(typeof nilai(lb,r,ak[1])!=="number")r++;const f=$("fx");f.focus();mulaiEdit("f2");f.value=r<ak[0]?`=SUM(${alamat(r,ak[1])}:${alamat(ak[0]-1,ak[1])})`:"=SUM(";f.setSelectionRange(f.value.length,f.value.length);gambar()}};
 document.querySelector(".alat").addEventListener("pointerdown",e=>e.preventDefault());
 document.querySelector(".alat").addEventListener("click",e=>{const b=e.target.dataset.b;if(!b)return;if(ed)kunciEdit();AKSI[b]()});
