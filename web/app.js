@@ -1511,20 +1511,9 @@ for (const jenis of ["copy", "cut", "contextmenu", "selectstart", "dragstart"]) 
   });
 }
 
-let sudahMuatUlang = false;
-
 function daftarkanSw() {
   try {
     if ("serviceWorker" in navigator && window.isSecureContext) {
-      // A phone that opened an older build runs that build's cached files on this visit. When the new
-      // worker takes over, load the new files at once, but only before registration: never during a test.
-      const lama = !!navigator.serviceWorker.controller;
-      navigator.serviceWorker.addEventListener("controllerchange", () => {
-        if (lama && !s.token && !sudahMuatUlang) {
-          sudahMuatUlang = true;
-          location.reload();
-        }
-      });
       navigator.serviceWorker.register("sw.js").catch(() => {});
     }
   } catch {

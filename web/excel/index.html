@@ -79,7 +79,7 @@ button:disabled{opacity:.45;cursor:default}.diam{background:var(--hi);color:#111
 <dialog id="yakin"><h2>Selesaikan tes?</h2><p>Setelah selesai, lembar kerja tidak dapat dibuka lagi.</p><div class="baris"><button class="p" id="ya" type="button">Ya, selesai</button><button id="tidak" type="button">Kembali mengerjakan</button></div></dialog>
 <script src="hyperformula.full.min.js"></script>
 <script>{
-const $=i=>document.getElementById(i),Q=new URLSearchParams(location.search),PID=(Q.get("p")||"").replace(/[^0-9a-f]/gi,"").slice(0,16).toLowerCase(),KUNCI="tes-excel-2"+(PID?":"+PID:""),MENIT=35,BR=27,KL=9,H="ABCDEFGHI";
+const $=i=>document.getElementById(i),Q=new URLSearchParams(location.search),PID=(()=>{let p=(Q.get("p")||"").replace(/[^0-9a-f]/gi,"").slice(0,16).toLowerCase();try{if(p)localStorage.setItem("tes-excel-p",p);else p=(localStorage.getItem("tes-excel-p")||"").replace(/[^0-9a-f]/g,"").slice(0,16)}catch{}return p})(),KUNCI="tes-excel-2"+(PID?":"+PID:""),MENIT=35,BR=27,KL=9,H="ABCDEFGHI";
 const esc=s=>String(s).replace(/[&<>"']/g,c=>"&#"+c.charCodeAt(0)+";");
 const TUGAS=["Di lembar <b>Data</b>, urutkan semua baris menurut tanggal, dari yang paling lama.","Samakan penulisan kolom Kategori. Hanya empat nama yang dipakai: <b>Transport</b>, <b>Perlengkapan Kantor</b>, <b>Kebersihan</b>, <b>Perawatan</b>.","Isi Kategori yang masih kosong. Transport = bensin, tol, parkir. Perlengkapan Kantor = alat tulis, kertas, tinta. Kebersihan = alat dan bahan bersih-bersih. Perawatan = servis, perbaikan, penggantian.","Ada satu nota yang tercatat dua kali. Pada salah satu barisnya, ubah Qty menjadi <b>0</b> dan tulis <b>GANDA</b> di kolom Catatan.","Isi kolom Jumlah untuk semua baris dengan rumus Qty × Harga.","Di lembar <b>Rekap</b>, hitung Total tiap kategori dari lembar Data, lalu isi baris TOTAL.","Isi Persen: porsi tiap kategori terhadap TOTAL.","Isi Anggaran tiap kategori dari lembar <b>Anggaran</b> (urutannya berbeda). Lalu Selisih = Anggaran − Total.","Isi Status tiap kategori dengan rumus: <b>LEBIH</b> bila Total melebihi Anggaran, <b>AMAN</b> bila tidak.","Isi Pengeluaran terbesar (Jumlah tertinggi dari satu nota) dan Sisa kas (Kas awal − TOTAL)."];
 const P="Perlengkapan Kantor";
@@ -90,8 +90,8 @@ Rekap:isi([["Kategori","Total","Persen","Anggaran","Selisih","Status"],["Transpo
 Anggaran:isi([["Kategori","Anggaran"],["Perawatan",1000000],["Kebersihan",300000],["Transport",700000],[P,650000]])});
 const LEBAR={Data:[104,84,184,176,60,100,110,110,70],Rekap:[184,120,90,120,120,100,80,80,80],Anggaran:[184,120,90,90,90,90,80,80,80]},SHEET=Object.keys(LEBAR);
 let st=null,hf,lb="Data",ak=[1,0],uj=[1,0],mode="siap",ed=null,tunjuk=null,seret=null,undo=[],redo=[],papan=null,jamId,barisTerakhir;
-let idTab;try{idTab=sessionStorage.getItem("tes-excel-tab")||String(Math.random());sessionStorage.setItem("tes-excel-tab",idTab)}catch{idTab=String(Math.random())}
-let baru=null,basi=false;const simpan=()=>{if(!basi)try{localStorage.setItem(KUNCI,JSON.stringify(st))}catch{}};
+const idTab=String(Math.random()),saatMuat=Date.now();let tabLama=null;try{tabLama=sessionStorage.getItem("tes-excel-tab");sessionStorage.setItem("tes-excel-tab",idTab)}catch{}
+let baru=null,basi=false;const simpan=()=>{if(basi)return;try{if(!st.end&&JSON.parse(localStorage.getItem(KUNCI)||"null")?.end){basi=true;location.reload();return}localStorage.setItem(KUNCI,JSON.stringify(st))}catch{}};
 // ---- numbers and formulas
 const angka=s=>{let t=s.trim().replace(/^(-?)\s*Rp\.?\s*/i,"$1").replace(/,-+$/,""),p=1;if(/%$/.test(t)){p=.01;t=t.slice(0,-1).trim()}
  if(/^-?\d{1,3}(\.\d{3})+(,\d+)?$/.test(t))t=t.replace(/\./g,"").replace(",",".");else if(/^-?\d+,\d+$/.test(t))t=t.replace(",",".");else if(!/^-?\d+(\.\d+)?$/.test(t))return null;return +(t*p).toPrecision(15)};
@@ -102,6 +102,7 @@ const baku=f=>{f=kutip(f);const titik=f.replace(/"[^"]*"/g,"").includes(";"),fn=
 const keHf=v=>v===""?null:v[0]==="="&&v.length>1?baku(v):(n=>n===null?"'"+v:n)(angka(v));
 const geser=(f,db,dk)=>luar(f,x=>x.replace(/(^|[^A-Za-z0-9_$])(\$?)([A-Za-z]{1,2})(\$?)(\d{1,3})(?![\d(A-Za-z_])/g,(m,p,a,k,b,r)=>{
  const c=a?k:H[H.indexOf(k.toUpperCase())+dk],n=b?+r:+r+db;return p+(!c||n<1?"#REF!":a+c+b+n)}));
+const rumusTanda=v=>{if(!/^[+-]/.test(v)||angka(v)!==null)return false;let x=v.replace(/"[^"]*"/g,"");if(!/(^|[^A-Za-z0-9_])\$?[A-Ia-i]\$?\d/.test(x))return false;x=x.replace(/[A-Za-z_]\w*\s*[(!]/g,"(").replace(/(^|[^A-Za-z0-9_])\$?[A-Ia-i]\$?\d{1,2}(?![A-Za-z0-9_])/g,"$10");return!/[A-Za-z]/.test(x)&&!/\d\s+\d/.test(x)};
 const salinSel=(v,db,dk)=>v[0]==="="?geser(v,db,dk):v;
 const nilai=(s,r,c)=>{const v=hf.getCellValue({sheet:hf.getSheetId(s),row:r,col:c});return v&&typeof v==="object"?(v.value||"#ERROR!"):v};
 const bangun=()=>{hf?.destroy();hf=HyperFormula.buildFromSheets(Object.fromEntries(SHEET.map(s=>[s,st.raw[s].map(r=>r.map(keHf))])),{licenseKey:"gpl-v3",useArrayArithmetic:true},[{name:"TRUE",expression:"=TRUE()"},{name:"FALSE",expression:"=FALSE()"}])};
@@ -122,9 +123,9 @@ function gambar(){document.body.classList.toggle("ed",!!ed);const [a,b,c,d]=kota
  if(!ed){const g=document.createElement("i");g.id="gagang";const t=td(c,d);t.style.overflow="visible";t.append(g)}
  $("alamat").textContent=ed?(ed.s===lb?"":ed.s+"!")+alamat(...ed.a):alamat(...ak);
  $("status").textContent=n>1?`Rata-rata ${(jml/n).toLocaleString("id-ID",{maximumFractionDigits:2})}   Banyak ${isiN}   Jumlah ${jml.toLocaleString("id-ID",{maximumFractionDigits:2})}`:"Siap"}
-function pilih(r,c,rentang){r=Math.max(0,Math.min(BR-1,r));c=Math.max(0,Math.min(KL-1,c));if(rentang)uj=[r,c];else ak=uj=[r,c];const f=$("fx");f.value=st.raw[lb][ak[0]][ak[1]];gambar();if(!seret)td(...uj)?.scrollIntoView({block:"nearest",inline:"nearest"});if(matchMedia("(pointer:fine)").matches||document.activeElement===f){f.focus({preventScroll:true});f.select()}}
+function pilih(r,c,rentang){baru=null;r=Math.max(0,Math.min(BR-1,r));c=Math.max(0,Math.min(KL-1,c));if(rentang)uj=[r,c];else ak=uj=[r,c];const f=$("fx");f.value=st.raw[lb][ak[0]][ak[1]];gambar();if(!seret)td(...uj)?.scrollIntoView({block:"nearest",inline:"nearest"});if(matchMedia("(pointer:fine)").matches||document.activeElement===f){f.focus({preventScroll:true});f.select()}}
 function mulaiEdit(cara){if(!ed){ed={s:lb,a:[...ak],cara};uj=[...ak]}tunjuk=null}
-function kunciEdit(){if(!ed)return;let v=$("fx").value.trim();const e=ed;if(/^[+-]/.test(v)&&angka(v)===null&&/[A-Za-z]{1,2}\$?\d/.test(v))v="="+v;if(v[0]==="="){v=kutip(v);const n=(v.replace(/"[^"]*"/g,"").match(/\(/g)||[]).length-(v.replace(/"[^"]*"/g,"").match(/\)/g)||[]).length;if(n>0)v+=")".repeat(n)}
+function kunciEdit(){if(!ed)return;let v=$("fx").value.trim();const e=ed;if(rumusTanda(v))v="="+v;if(v[0]==="="){v=kutip(v);const n=(v.replace(/"[^"]*"/g,"").match(/\(/g)||[]).length-(v.replace(/"[^"]*"/g,"").match(/\)/g)||[]).length;if(n>0)v+=")".repeat(n)}
  ed=null;tunjuk=null;if(lb!==e.s){lb=e.s;tabel()}ak=uj=[...e.a];if(v!==st.raw[e.s][e.a[0]][e.a[1]])ubah([[e.s,...e.a,v]])}
 function batal(){const e=ed;ed=null;tunjuk=null;if(e&&lb!==e.s){lb=e.s;tabel()}pilih(...ak)}
 const bisaTunjuk=()=>{const f=$("fx");if(!ed||f.value[0]!=="=")return false;if(tunjuk&&f.selectionStart===tunjuk.akhir)return true;return /[=(,;+\-*/<>&:^]\s*$/.test(f.value.slice(0,f.selectionStart))};
@@ -148,14 +149,15 @@ addEventListener("pointercancel",()=>seret=null);
 $("wadah").addEventListener("mousedown",e=>{if(e.target.closest("td"))e.preventDefault()});
 $("wadah").addEventListener("dblclick",e=>{const t=e.target.closest("td[data-r]");if(!t||ed)return;if(e.target.id==="gagang")return isiBawah();const f=$("fx");f.focus();mulaiEdit("f2");f.setSelectionRange(f.value.length,f.value.length);gambar()});
 function isiKe([a,b,c,d],[r2,c2]){const u=[],h=c-a+1,l=d-b+1;for(let r=a;r<=r2;r++)for(let k=b;k<=c2;k++){if(r<=c&&k<=d)continue;const sr=a+(r-a)%h,sk=b+(k-b)%l;u.push([lb,r,k,salinSel(st.raw[lb][sr][sk],r-sr,k-sk)])}ak=[a,b];uj=[r2,c2];ubah(u);pilih(a,b);uj=[r2,c2];gambar()}
-function isiBawah(){let [a,b,c,d]=kotak();if(c>a)return isiKe([a,b,a,d],[c,d]);
- if(b===d){const t=baru;if(t&&t.s===lb&&t.r+1===a&&t.c===b){a=t.r;ak=uj=[a,b]}else if(st.raw[lb][a][b]===""){$("status").textContent="Sel ini kosong. Pilih sel yang sudah berisi, lalu tekan Isi ke bawah.";return}}
+function isiBawah(){const [a0,b,c,d]=kotak();if(c>a0)return isiKe([a0,b,a0,d],[c,d]);
+ const t=baru,a=b===d&&t&&t.s===lb&&t.r+1===a0&&t.c===b?t.r:a0;
+ if(b===d&&st.raw[lb][a][b]===""){$("status").textContent="Sel ini kosong. Pilih sel yang sudah berisi, lalu tekan Isi ke bawah.";return}
  let r=a;while(r+1<BR&&st.raw[lb][r+1].some((v,i)=>(i<b||i>d)&&v!=="")&&st.raw[lb][r+1][0]!=="TOTAL")r++;if(r>a)isiKe([a,b,a,d],[r,d]);else $("status").textContent="Tidak ada baris di bawahnya untuk diisi."}
 function urut(naik){const k=ak[1];let n=1;while(n<BR&&st.raw[lb][n].some(x=>x!=="")&&st.raw[lb][n][0]!=="TOTAL")n++;if(n<3)return;const kunci=r=>{const v=nilai(lb,r,k),m=/^(\d\d?)\/(\d\d?)\/(\d{4})$/.exec(v??"");return m?+m[3]*1e4+ +m[2]*100+ +m[1]:v};
  const id=Array.from({length:n-1},(_,i)=>i+1),kk=Object.fromEntries(id.map(i=>[i,kunci(i)]));id.sort((x,y)=>{const p=kk[x],q=kk[y],kp=p===null||p==="",kq=q===null||q==="";if(kp||kq)return kp-kq||x-y;const h=typeof p==="number"&&typeof q==="number"?p-q:typeof p==="number"?-1:typeof q==="number"?1:String(p).localeCompare(String(q),"id");return(naik?h:-h)||x-y});
  const u=[],asal=st.raw[lb].map(r=>[...r]);id.forEach((dr,i)=>{const ke=i+1;if(dr!==ke)for(let c=0;c<KL;c++)u.push([lb,ke,c,salinSel(asal[dr][c],ke-dr,0)])});ubah(u);pilih(...ak);$("status").textContent="Diurutkan menurut kolom "+H[k]+"."}
 function hapus(){const [a,b,c,d]=kotak(),u=[];for(let r=a;r<=c;r++)for(let k=b;k<=d;k++)if(st.raw[lb][r][k]!=="")u.push([lb,r,k,""]);ubah(u);$("fx").value=st.raw[lb][ak[0]][ak[1]]}
-function mundur(dari,ke,i){const x=dari.pop();if(!x)return;ke.push(x);const s=x[i][0][0];if(s!==lb){lb=s;tabel()}pasang(x[i]);pilih(...ak)}
+function mundur(dari,ke,i){const x=dari.pop();if(!x)return;ke.push(x);const s=x[i][0][0];if(s!==lb){lb=s;tabel()}pasang(x[i]);bangun();pilih(...ak)}
 const AKSI={undo:()=>mundur(undo,redo,0),redo:()=>mundur(redo,undo,1),isi:isiBawah,az:()=>urut(true),za:()=>urut(false),del:hapus,sum(){let r=ak[0]-1;while(r>0&&typeof nilai(lb,r,ak[1])==="number")r--;if(typeof nilai(lb,r,ak[1])!=="number")r++;const f=$("fx");f.focus();mulaiEdit("f2");f.value=r<ak[0]?`=SUM(${alamat(r,ak[1])}:${alamat(ak[0]-1,ak[1])})`:"=SUM(";f.setSelectionRange(f.value.length,f.value.length);gambar()}};
 document.querySelector(".alat").addEventListener("pointerdown",e=>e.preventDefault());
 document.querySelector(".alat").addEventListener("click",e=>{const b=e.target.dataset.b;if(!b)return;if(ed)kunciEdit();AKSI[b]()});
@@ -195,7 +197,7 @@ function buka(){st.tab=idTab;bangun();$("awal").hidden=$("umum").hidden=true;$("
 $("daftar").addEventListener("change",e=>{st.cek[+e.target.id.slice(1)]=e.target.checked;simpan()});
 $("fm").addEventListener("submit",e=>{e.preventDefault();const n=$("nama").value.trim();if(n.length<3){$("muat").textContent="Tulis nama lengkap Anda.";return}$("awal").hidden=true;$("umum").hidden=false;scrollTo(0,0);$("judul").focus()});
 $("siap").addEventListener("change",e=>$("gas").disabled=!e.target.checked);
-addEventListener("storage",e=>{if(e.key===KUNCI&&e.newValue&&st){try{if(JSON.parse(e.newValue).tab===idTab)return}catch{}basi=true;clearInterval(jamId);$("lain").hidden=false}});$("sini").onclick=()=>location.reload();
+addEventListener("storage",e=>{if(e.key===KUNCI&&e.newValue&&st){try{const t=JSON.parse(e.newValue).tab;if(t===idTab||(t===tabLama&&Date.now()-saatMuat<3000))return}catch{}basi=true;clearInterval(jamId);$("lain").hidden=false}});$("sini").onclick=()=>location.reload();
 $("gas").onclick=()=>{try{const x=JSON.parse(localStorage.getItem(KUNCI));if(x?.raw){location.reload();return}}catch{}st={nama:$("nama").value.trim(),mulai:Date.now(),raw:BUKU(),cek:[],keluar:0};simpan();scrollTo(0,0);buka()};
 document.addEventListener("visibilitychange",()=>{if(document.hidden&&st&&!st.end){st.keluar++;simpan()}});
 $("selesai").onclick=()=>$("yakin").showModal();$("tidak").onclick=()=>$("yakin").close();$("ya").onclick=tutup;
