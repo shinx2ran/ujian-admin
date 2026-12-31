@@ -31,8 +31,8 @@ export function sudahDiatur() {
   );
 }
 
-/** One call. Returns the function's jsonb answer ({ok, ...}); throws GalatJaringan or GalatApi. */
-export async function panggil(fn, args) {
+/** One call (opsi.keepalive: let it finish after the page is left). Returns the function's jsonb answer ({ok, ...}); throws GalatJaringan or GalatApi. */
+export async function panggil(fn, args, opsi = {}) {
   const ctl = new AbortController();
   const waktuHabis = setTimeout(() => ctl.abort(), BATAS_MS);
   try {
@@ -47,6 +47,8 @@ export async function panggil(fn, args) {
         },
         body: JSON.stringify(args),
         cache: "no-store",
+        // keepalive: the call may outlive the page (a report sent while the candidate leaves for another page)
+        keepalive: opsi.keepalive === true,
         signal: ctl.signal,
       });
     } catch (e) {

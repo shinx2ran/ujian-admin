@@ -48,6 +48,7 @@ function hapus(kunci) {
 
 const K_TOKEN = "ujian.token";
 const K_KLIEN = "ujian.klien"; // this browser's id (klien_id), so a lost registration answer can be retried
+const K_TANDA = "ujian.tanda"; // the tag of a personal link (?u=TAG), Revision 7
 const K_KODE = "ujian.kode"; // the code of the last registration, for "Daftarkan peserta lain di HP ini"
 const kDraf = (token, bagian) => `ujian.draf.${token}.${bagian}`;
 // Revision 4: the phone's copy of the running section, one per token: {kode, nama, bagian, soal, tenggat},
@@ -58,6 +59,7 @@ const kDraf = (token, bagian) => `ujian.draf.${token}.${bagian}`;
 const kSesi = (token) => `ujian.sesi.${token}`;
 const POLA_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const POLA_KODE = /^[A-Z0-9]{6,12}$/;
+const POLA_TANDA = /^[a-z0-9]{4,12}$/;
 
 // How often the remaining time is re-synced from the server while a section runs. Tests may shorten it by
 // setting window.__ujianSinkronMs before the app loads; it can never be made longer or switched off.
@@ -132,8 +134,9 @@ function tampil(nama, ...isi) {
 function hapusKodeDariAlamat() {
   try {
     const u = new URL(location.href);
-    if (u.searchParams.has("k")) {
+    if (u.searchParams.has("k") || u.searchParams.has("u")) {
       u.searchParams.delete("k");
+      u.searchParams.delete("u");
       history.replaceState(history.state, "", u.pathname + u.search + u.hash);
     }
   } catch {
@@ -162,18 +165,24 @@ function uuidBaru() {
 
 /** This browser's id (kept in memory and, when possible, in localStorage); null when no random source works. */
 function klienId() {
-  if (!s.klienId) {
-    const ada = baca(K_KLIEN);
-    if (typeof ada === "string" && POLA_UUID.test(ada)) s.klienId = ada.toLowerCase();
-    else {
-      try {
-        s.klienId = uuidBaru();
-      } catch {
-        return null;
-      }
-      tulis(K_KLIEN, s.klienId);
-    }
+  // The stored id wins over the one in memory: another tab may have pressed "Daftarkan peserta lain" (which
+  // removes it) since this tab last looked, and this tab must then not go on with the earlier person's id.
+  const ada = baca(K_KLIEN);
+  if (typeof ada === "string" && POLA_UUID.test(ada)) {
+    s.klienId = ada.toLowerCase();
+    s.klienTakTersimpan = false;
+    return s.klienId;
   }
+  // Nothing stored. Keep the id in memory only when this browser cannot store one at all.
+  if (s.klienId && s.klienTakTersimpan) return s.klienId;
+  try {
+    s.klienId = uuidBaru();
+  } catch {
+    s.klienId = null;
+    return null;
+  }
+  tulis(K_KLIEN, s.klienId);
+  s.klienTakTersimpan = baca(K_KLIEN) !== s.klienId;
   return s.klienId;
 }
 
@@ -448,6 +457,35 @@ function layarKode(pesan = "", nilaiAwal = "") {
   );
 }
 
+/**
+ * Revision 7: tells the server that the link was opened ("buka") or that the candidate goes on to the Excel
+ * test ("excel"), with the link's tag and the kind of phone. For the owner's overview only: it is never
+ * waited for, never retried and never shown, and the test works the same when it fails.
+ */
+function catat(kejadian, kode) {
+  try {
+    const tanda = baca(K_TANDA);
+    const klien = klienId();
+    const layar = `${screen.width}x${screen.height}@${Math.round((devicePixelRatio || 1) * 100) / 100}`;
+    panggil(
+      "ujian_catat",
+      {
+        p_kode: kode,
+        p_data: {
+          kejadian,
+          ...(typeof tanda === "string" && POLA_TANDA.test(tanda) ? { tanda } : {}),
+          ...(klien ? { klien_id: klien } : {}),
+          user_agent: navigator.userAgent.slice(0, 300),
+          layar,
+        },
+      },
+      { keepalive: true },
+    ).catch(() => {});
+  } catch {
+    // a report is never worth an error
+  }
+}
+
 async function cekKode(kode) {
   layarMemuat("Memeriksa kode…");
   const r = await panggilAman("ujian_info", { p_kode: kode });
@@ -455,6 +493,7 @@ async function cekKode(kode) {
     layarKode(pesanKode(r.kode), kode);
     return;
   }
+  catat("buka", kode);
   s.info = { ...r, kode };
   layarData();
 }
@@ -1426,7 +1465,17 @@ function layarSelesai() {
       // No digits on this screen (the tests read any digit here as a score).
       el("p", {}, "Tes ini dikerjakan di HP ini, di browser yang sama. Aturan dan lamanya dijelaskan di halaman tes. Waktu baru berjalan setelah Anda menekan tombol mulai di sana."),
       el("p", { class: "tebal" }, "Di akhir tes muncul kode: kirim kode itu ke panitia melalui WhatsApp."),
-      el("a", { class: "tombol", href: tautanExcel() }, "Buka tes praktik Excel"),
+      el(
+        "a",
+        {
+          class: "tombol",
+          href: tautanExcel(),
+          onclick: () => catat("excel", baca(K_KODE) ?? s.info?.kode),
+          // the middle button opens the link in a new tab without a click event
+          onauxclick: (e) => e.button === 1 && catat("excel", baca(K_KODE) ?? s.info?.kode),
+        },
+        "Buka tes praktik Excel",
+      ),
     ),
     tombol("Daftarkan peserta lain di HP ini", pesertaLain, "tombol kedua"),
   );
@@ -1450,6 +1499,11 @@ function pesertaLain() {
   const kode = POLA_KODE.test(dariTautan) ? dariTautan : normalKode(baca(K_KODE) ?? s.info?.kode);
   hapusSimpananPeserta(s.token); // Revision 4: no draft or section copy of the earlier candidate stays
   hapus(K_TOKEN);
+  // The next person on this phone is not the one the stored tag was made for. If this page was opened with
+  // another person's personal link, that tag is theirs.
+  hapus(K_TANDA);
+  if (tandaTunda) tulis(K_TANDA, tandaTunda);
+  tandaTunda = null;
   hapus(K_KLIEN);
   s.klienId = null;
   s.token = null;
@@ -1518,6 +1572,20 @@ function daftarkanSw() {
     }
   } catch {
     // no service worker: the app works without it
+  }
+}
+
+// The tag of a personal link (?u=TAG): kept on this phone, so later reports carry it too.
+// While a candidate is registered on this phone the stored tag stays theirs: a different tag in the link
+// belongs to whoever opened it, and waits (tandaTunda) until "Daftarkan peserta lain di HP ini" is pressed.
+let tandaTunda = null;
+{
+  const t = String(new URLSearchParams(location.search).get("u") ?? "").trim().toLowerCase();
+  if (POLA_TANDA.test(t)) {
+    const token = baca(K_TOKEN);
+    if (typeof token === "string" && POLA_UUID.test(token)) {
+      if (t !== baca(K_TANDA)) tandaTunda = t;
+    } else tulis(K_TANDA, t);
   }
 }
 
